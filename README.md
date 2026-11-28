@@ -92,12 +92,19 @@ Width profiles are out of scope.
 - Dash edges at corners: kurbo and SVG stroke each dash as a run of its
   own, so a corner's join appears whole the moment a dash reaches past the
   vertex, and the dash cap turns to the new direction at once. kurbo-se
-  makes that continuous. Over the first half width past a corner (less if
-  the next segment is shorter), a dash edge swings about the vertex: the
-  join is drawn as far as the edge has swung, a round or square dash cap
-  swings with it, and a square cap at the dash's end grows in from
-  nothing. Farther from every corner, a dash is exactly the independent
-  run. Square dots turn with the path through a corner.
+  makes that continuous: near a corner, a dash edge is a straight cut
+  across the stroke. The cut stays square to the path until its inner end
+  reaches the corner's inner point, where the inner edges meet. It turns
+  about that point, eased, with its outer end going round the join, and
+  leaves square to the next segment. Where the inner edge is the path
+  itself, as for an outside stroke at a convex corner, that point is the
+  vertex: the dash's end on the path waits there while the cut turns, then
+  catches up. The dash is always exactly a stretch of the solid stroke, so
+  no gaps open and nothing leans out. Square caps extend the dash along the
+  stroke, and round caps turn with the cut. At needle-sharp corners, where
+  the inner edges meet more than one and a half widths from the vertex, a
+  dash stays the independent run, as does any dash with both edges outside
+  every corner's window. Square dots turn with the path through a corner.
 - Exact shared boundary: for one-sided strokes the boundary at distance 0
   is the source path, element for element.
 

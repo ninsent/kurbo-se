@@ -7,7 +7,8 @@
 //! `(2, 7, 4, 2, 7, 4)`, so parity never flips as the pattern repeats.
 
 use kurbo::{
-    BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Point, Shape, Vec2,
+    BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg,
+    Point, Shape, Vec2,
 };
 use kurbo_se::{Cap, DashStyle, StrokeSide, StrokeStyle, stroke_aligned};
 
@@ -120,6 +121,56 @@ fn dash_starts(path: &BezPath, offset: f64, pattern: &[f64]) -> Vec<Point> {
         last = el.end_point().unwrap_or(last);
     }
     starts
+}
+
+/// Each corner of `path` with how far its window reaches from the vertex,
+/// for a band `width` wide on the right of the path; see `Pivot` in
+/// `src/expand.rs`. With `θ` the turn: where the band is on the inside of
+/// it, the cut turns about the inner corner `a = width·tan(θ/2)` along the
+/// path either side, and the run reaches `a + max(a/2, width·sin θ − a)`;
+/// a corner with `a` over one and a half widths has no window. Where the
+/// band is on the outside of the turn, its edge on the path stops at the
+/// vertex for `width·tan(θ/2)`, at most one and a half widths, and catches
+/// up by three times that. Two windows share a segment by what each wants,
+/// so here each is only kept within the segments beside it.
+fn corner_windows(path: &BezPath, width: f64) -> Vec<(Point, f64)> {
+    let segs: Vec<PathSeg> = path.segments().collect();
+    let n = segs.len();
+    let closed = matches!(path.elements().last(), Some(PathEl::ClosePath));
+    let tangents = |seg: &PathSeg| match *seg {
+        PathSeg::Line(l) => (l.p1 - l.p0, l.p1 - l.p0),
+        PathSeg::Quad(q) => (q.p1 - q.p0, q.p2 - q.p1),
+        PathSeg::Cubic(c) => (c.p1 - c.p0, c.p3 - c.p2),
+    };
+    let most = 1.5 * width;
+    let mut windows = Vec::new();
+    for j in 0..n {
+        let i = match j {
+            0 if closed => n - 1,
+            0 => continue,
+            _ => j - 1,
+        };
+        let (t_in, t_out) = (tangents(&segs[i]).1, tangents(&segs[j]).0);
+        let cross = t_in.cross(t_out);
+        let turn = cross.atan2(t_in.dot(t_out)).abs();
+        if turn < 1e-6 {
+            continue;
+        }
+        let tan_half = (0.5 * turn).tan();
+        // A positive cross turns towards the right side, where the band is.
+        let reach = if cross > 0.0 {
+            let a = width * tan_half;
+            if a > most {
+                continue;
+            }
+            a + (0.5 * a).max(width * turn.sin() - a)
+        } else {
+            3.0 * (width * tan_half).min(most)
+        };
+        let room = segs[i].arclen(1e-6).min(segs[j].arclen(1e-6));
+        windows.push((segs[j].start(), reach.min(room)));
+    }
+    windows
 }
 
 /// Distance from `p` to the nearest of `points`.
@@ -236,7 +287,10 @@ fn right_dashed(pattern: &[f64], offset: f64, cap: Cap) -> StrokeStyle {
 /// sharp enough for the fill mask to trim a dash, the reverse holds too: no
 /// dash starts anywhere else, except at the crossing, where a piece
 /// boundary cuts a dash in two. That catches a dash split at the start
-/// point instead of joined.
+/// point instead of joined. A dash edge in a corner's window pivots through
+/// the corner on a slanted cut, or waits at the vertex and catches up (see
+/// `tests/dash_corners.rs`), so a start that close to a vertex is left out
+/// either way.
 #[test]
 fn dash_phase_continues_across_self_intersections() {
     let cases = [
@@ -267,7 +321,14 @@ fn dash_phase_continues_across_self_intersections() {
                 let want = dash_starts(&path, offset, pattern);
                 let case = format!("{name}, pattern {pattern:?}, offset {offset}");
                 assert!(!want.is_empty(), "{case}: no dashes");
-                for &w in &want {
+                // Half the band's width of 2, with a little room.
+                let windows = corner_windows(&path, 2.0);
+                let at_corner = |p: Point| {
+                    windows
+                        .iter()
+                        .any(|&(c, reach)| (p - c).hypot() < reach + 1e-3)
+                };
+                for &w in want.iter().filter(|&&w| !at_corner(w)) {
                     let miss = nearest(&got, w);
                     assert!(
                         miss < 1e-3,
@@ -275,7 +336,7 @@ fn dash_phase_continues_across_self_intersections() {
                     );
                 }
                 if exact {
-                    for &g in &got {
+                    for &g in got.iter().filter(|&&g| !at_corner(g)) {
                         assert!(
                             nearest(&want, g).min((g - crossing).hypot()) < 1e-3,
                             "{case}: a dash starts at {g:?}, where kurbo's does not"

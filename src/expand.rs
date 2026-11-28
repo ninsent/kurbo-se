@@ -26,54 +26,30 @@
 //!
 //! # Dash edges at corners
 //!
-//! A dash is a run cut out of a longer path, and the cut is perpendicular
-//! to the path. A join, though, belongs to a single point of arc length.
-//! Stroked as an independent run, as kurbo and SVG stroke dashes, a dash
-//! draws a corner's join whole as soon as it reaches past the vertex and
-//! not at all once it stops short of it, and its cap turns from the
-//! incoming direction to the outgoing one at once. With an animated dash
-//! offset, joins and caps flash on and off.
+//! [`Band::run_dash`] expands one dash. Where an edge of the dash is going
+//! round a corner, the run arrives covering the corner's whole window, and
+//! the band cuts it back to that edge's [`Pivot`]: a straight cut between
+//! its inner and outer edge, which the solid stroke shares. The inner side
+//! first goes straight across the inner corner, where the two inner edges
+//! meet. The cut's inner end then lands on that edge, and its outer end
+//! where the turned cut meets the outer edge, join included. A round or
+//! square cap on such an edge is the usual one, turned with the cut.
 //!
-//! [`Band::run_dash`] makes that continuous. While a dash edge is within
-//! half the stroke width of the corner it has just rounded, its cut swings
-//! about the vertex instead: the join is drawn only up to the swing, a
-//! round or square dash cap rides the swinging cut, and a square cap at the
-//! dash's real end grows in from nothing. Once the edge is half a width
-//! past the corner, or at the end of the segment after it if that is
-//! shorter, the swing is complete and the dash is exactly the independent
-//! run again. A dash whose edges are farther from every corner than that
-//! is expanded as before, and solid strokes never take this path.
+//! For any dash, the inner side of a bevel or round join routes through
+//! the vertex wherever a piece beside it is shorter than half the width.
+//! The direct route cuts a notch into the strip on the other side, which
+//! only a strip at least that long covers.
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
 use kurbo::common::solve_quadratic;
 use kurbo::offset::offset_cubic;
 use kurbo::{
-    Affine, BezPath, Cap, CubicBez, Join, Line, ParamCurve, PathEl, PathSeg, Point, QuadBez, Vec2,
+    Affine, BezPath, Cap, CubicBez, Join, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg,
+    Point, QuadBez, Vec2,
 };
 
 use crate::math;
-
-/// How the two edges of one dash meet the corners next to them.
-///
-/// `trail` belongs to the corner after the dash's first piece, `lead` to
-/// the corner before its last piece. Each is how far that edge has swung
-/// through its corner, from `0` with the edge on the vertex to `1` once it
-/// is a full transition length past it. `1` also stands for "no corner".
-/// See the module docs and [`Band::run_dash`].
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct DashEnds {
-    pub trail: f64,
-    pub lead: f64,
-}
-
-impl DashEnds {
-    /// Both edges clear of any corner: the dash expands as an independent run.
-    pub(crate) const CLEAR: DashEnds = DashEnds {
-        trail: 1.0,
-        lead: 1.0,
-    };
-}
 
 /// Per-run parameters of the band expansion.
 #[derive(Copy, Clone)]
@@ -113,6 +89,168 @@ impl BandParams<'_> {
     }
 }
 
+/// A dash edge going round a corner, for [`Band::run_dash`].
+///
+/// Near a corner, a dash edge is a straight cut from the band's inner edge
+/// to its outer one, and the dash is exactly the stretch of the solid
+/// stroke behind it. The cut is square to the path until its inner end
+/// reaches the pivot, the inner corner where the band's two inner edges
+/// meet, `a` along the path either side of the vertex. It then turns about
+/// the pivot until it is square to the path on the other side, its outer
+/// end going round the join on the outer edge, and moves on from there.
+/// The turn is eased so that the outer end keeps the speed it came with
+/// at both ends of the turn and goes faster in between.
+///
+/// Where the band's inner edge is the path itself, `a` is 0 and the
+/// pivot is the vertex. There the cut's end on the path stops at the
+/// vertex for `dwell` while the cut turns, and then catches up with the
+/// edge by the end of the window, speeding up and slowing down smoothly.
+///
+/// The run covers the corner's window, from `before` the vertex to `after`
+/// it, and is cut at both ends of the window and at `±a`. Those cuts are
+/// the marks below. The band cuts the run back to the edge.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct Pivot {
+    /// The drawing elements of the run that start at the window's start,
+    /// at `−a`, at `+a` and at the window's end, in that order. The run's
+    /// own end, which has no element after it, is `usize::MAX`.
+    pub marks: [usize; 4],
+    /// Where the edge is along the path, from the vertex: negative before
+    /// it.
+    pub x: f64,
+    /// Where the pivot is along the path, from the vertex.
+    pub a: f64,
+    /// How far the window reaches before and after the vertex.
+    pub before: f64,
+    pub after: f64,
+    /// How long the cut's end stops at the vertex when `a` is 0.
+    pub dwell: f64,
+    /// Whether the band's left side is on the inside of the turn.
+    pub inner_left: bool,
+    /// The path's unit tangent at the window's start.
+    pub t_start: Vec2,
+    /// How far the path turns, signed like [`rotate`]: from the window's
+    /// start to the vertex, at the vertex, and from there to the window's
+    /// end.
+    pub turns: [f64; 3],
+    /// The path across the window: the pieces of the run between its
+    /// first and last mark, at most four.
+    pub path: [Option<PathSeg>; 4],
+}
+
+impl Pivot {
+    /// The inner edge's element count out of a pair of boundary counts.
+    fn pick(&self, rec: (usize, usize)) -> usize {
+        if self.inner_left { rec.0 } else { rec.1 }
+    }
+
+    /// Where along the path the cut turns.
+    fn turn_span(&self) -> (f64, f64) {
+        if self.a > 0.0 {
+            (-self.a, self.a)
+        } else {
+            (0.0, self.dwell)
+        }
+    }
+
+    /// How far the cut at `y` along the path has turned from square at the
+    /// window's start, for a band `width` wide. The path's own curve on
+    /// either side turns it steadily; the corner turns it over the turn's
+    /// span, so that its outer end, `width` from the pivot when the turn
+    /// starts and ends, keeps the speed it has outside the turn.
+    fn turned(&self, y: f64, width: f64) -> f64 {
+        let (from, to) = self.turn_span();
+        let [curve_in, corner, curve_out] = self.turns;
+        let share = |y: f64, a: f64, b: f64| {
+            if b > a {
+                ((y - a) / (b - a)).clamp(0.0, 1.0)
+            } else if y >= b {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let span = to - from;
+        let corner_part = if span > 0.0 {
+            let slope = if corner != 0.0 && width > 0.0 {
+                (span / (width * math::abs(corner))).min(3.0)
+            } else {
+                1.0
+            };
+            corner * hermite(share(y, from, to), slope)
+        } else if y >= to {
+            corner
+        } else {
+            0.0
+        };
+        curve_in * share(y, -self.before, from) + corner_part + curve_out * share(y, to, self.after)
+    }
+
+    /// The unit direction the cut at `y` faces, for a band `width` wide.
+    fn ahead(&self, y: f64, width: f64) -> Vec2 {
+        let t = self.t_start * (1.0 / math::hypot(self.t_start.x, self.t_start.y));
+        rotate(t, self.turned(y, width))
+    }
+
+    /// Where the inner end of the cut at `y` along the path is, along the
+    /// inner edge from the window's start, given that edge's lengths:
+    /// `before` up to the stretch across the inner corner, `across` it and
+    /// `after` it to the window's end. Outside the window it carries on at
+    /// the edge's own pace.
+    fn inner_at(&self, y: f64, [before, across, after]: [f64; 3]) -> f64 {
+        let scaled = |len: f64, span: f64| if span > 0.0 { len / span } else { 1.0 };
+        if y < -self.a {
+            return before + (y + self.a) * scaled(before, self.before - self.a);
+        }
+        if self.a > 0.0 {
+            if y <= self.a {
+                return before + across * ((y + self.a) / (2.0 * self.a));
+            }
+            return before + across + (y - self.a) * scaled(after, self.after - self.a);
+        }
+        // Stop at the vertex, then catch up by the window's end.
+        let catch = self.after - self.dwell;
+        if y <= self.dwell {
+            before
+        } else if y <= self.after && catch > 0.0 {
+            let t = (y - self.dwell) / catch;
+            let caught = (y - self.dwell) + self.dwell * smooth(t);
+            before + across + caught * scaled(after, self.after)
+        } else {
+            before + across + after + (y - self.after)
+        }
+    }
+
+    /// Where the cut from `inner` to `outer` crosses the path. A one-sided
+    /// band's end on the path is that end itself.
+    fn on_path(&self, inner: Point, outer: Point) -> Point {
+        let line = Line::new(inner, outer);
+        let mut best: Option<(f64, Point)> = None;
+        for seg in self.path.iter().flatten() {
+            for hit in seg.intersect_line(line) {
+                let miss = math::abs(hit.line_t - 0.5);
+                if best.is_none_or(|(m, _)| miss < m) {
+                    best = Some((miss, line.eval(hit.line_t)));
+                }
+            }
+        }
+        best.map_or(inner.midpoint(outer), |(_, at)| at)
+    }
+}
+
+/// Hermite from 0 to 1 over `[0, 1]` with slope `m` at both ends.
+fn hermite(t: f64, m: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let (t2, t3) = (t * t, t * t * t);
+    m * (t3 - 2.0 * t2 + t) + (3.0 * t2 - 2.0 * t3) + m * (t3 - t2)
+}
+
+/// `3t² − 2t³` on `[0, 1]`: from 0 to 1, flat at both ends.
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Working state of one expansion run. Buffers are borrowed from the
 /// caller's context so repeated runs reuse allocations.
 pub(crate) struct Band<'a> {
@@ -131,22 +269,22 @@ pub(crate) struct Band<'a> {
     /// nothing, leaving the boundary accumulators intact. The region
     /// construction uses this to read a raw offset boundary directly.
     pub(crate) suppress_finish: bool,
-    /// Set while [`Band::run_dash`] runs; `None` for everything else.
-    ends: Option<DashEnds>,
-    /// Drawing elements expanded so far in the current subpath, and how
-    /// many the dash has in all (known only under `run_dash`).
+    /// Set while [`Band::run_dash`] runs.
+    dash: bool,
+    /// The dash's start and end edges where they are going round a
+    /// corner; see [`Band::run_dash`].
+    pivots: [Option<Pivot>; 2],
+    /// For each of those, how many elements the left and right boundaries
+    /// held when the run reached each of the pivot's marks.
+    marked: [[(usize, usize); 4]; 2],
+    /// Drawing elements expanded so far in the current subpath.
     drawn: usize,
-    n_drawn: usize,
     /// The index of the drawing element whose leading join is being
     /// emitted, while `do_join` runs between two elements.
     boundary: Option<usize>,
     /// Chords of the drawing elements on either side of `boundary`.
     prev_chord: f64,
     next_chord: f64,
-    /// How far the dash's end and start edges have swung through their
-    /// corners, when they are rounding one: their square caps grow in.
-    lead_reach: Option<f64>,
-    trail_reach: Option<f64>,
 }
 
 impl<'a> Band<'a> {
@@ -171,42 +309,31 @@ impl<'a> Band<'a> {
             last_pt: Point::ORIGIN,
             last_tan: Vec2::ZERO,
             suppress_finish: false,
-            ends: None,
+            dash: false,
+            pivots: [None, None],
+            marked: [[(0, 0); 4]; 2],
             drawn: 0,
-            n_drawn: 0,
             boundary: None,
             prev_chord: 0.0,
             next_chord: 0.0,
-            lead_reach: None,
-            trail_reach: None,
         }
     }
 
-    /// Expand one dash: a single open run, cut from a longer path.
-    ///
-    /// `ends` says how far the dash's edges are through the corners next to
-    /// them (see the module docs). The joins at those corners and the caps
-    /// at those edges follow the swing; everything else expands as
-    /// [`Band::run`] would. In addition, the inner side of a bevel or round
+    /// Expand one dash: a single open run, cut from a longer path, as
+    /// [`Band::run`] does, except that the inner side of a bevel or round
     /// join routes through the vertex wherever a piece beside it is shorter
-    /// than half the width: a short piece cannot cover the notch the direct
-    /// route cuts there.
-    pub(crate) fn run_dash(&mut self, els: &[PathEl], mut ends: DashEnds) {
-        // A centered band with round joins and a round cap at an edge is
-        // already continuous there: the cap and the join together always
-        // cover the disc about the vertex. Keep its outline as it was.
-        if self.p.d_left == self.p.d_right && self.p.join == Join::Round {
-            if self.p.start_cap == Cap::Round {
-                ends.trail = 1.0;
-            }
-            if self.p.end_cap == Cap::Round {
-                ends.lead = 1.0;
-            }
-        }
-        self.n_drawn = drawn_segments(els).count();
-        self.ends = Some(ends);
+    /// than half the width (see the module docs).
+    ///
+    /// `pivots` holds the dash's start and end edges where they are going
+    /// round a corner. The run then covers that corner's whole window, and
+    /// the band cuts it back to the edge's pivoting cut (see [`Pivot`]).
+    pub(crate) fn run_dash(&mut self, els: &[PathEl], pivots: [Option<Pivot>; 2]) {
+        self.dash = true;
+        self.pivots = pivots;
+        self.marked = [[(0, 0); 4]; 2];
         self.run(els.iter().copied());
-        self.ends = None;
+        self.dash = false;
+        self.pivots = [None, None];
     }
 
     /// Expand a stream of path elements. One or more subpaths, all sharing
@@ -272,32 +399,33 @@ impl<'a> Band<'a> {
 
     /// The join leading into the next drawing element, whose end lies
     /// `chord` from its start. Tracks which element boundary the join sits
-    /// on, for [`Band::run_dash`].
+    /// on, and records the boundaries where a pivot asks for it, for
+    /// [`Band::run_dash`].
     fn join_into(&mut self, tan0: Vec2, chord: Vec2) {
         let chord = math::hypot(chord.x, chord.y);
         self.next_chord = chord;
-        self.boundary = Some(self.drawn);
+        let i = self.drawn;
+        self.boundary = Some(i);
         self.do_join(tan0);
+        self.mark(i);
         self.boundary = None;
         self.prev_chord = chord;
         self.drawn += 1;
     }
 
-    /// The part `[lo, hi]` of this corner's turn that the dash's edges next
-    /// to it have swung through, or `None` when neither edge is rounding it.
-    fn swing(&self) -> Option<(f64, f64)> {
-        let ends = self.ends?;
-        let i = self.boundary?;
-        if i == 0 {
-            return None;
+    /// Record the boundaries' lengths for every pivot mark at drawing
+    /// element `i`.
+    fn mark(&mut self, i: usize) {
+        let lens = (self.left.elements().len(), self.right.elements().len());
+        for (pivot, marked) in self.pivots.iter().zip(&mut self.marked) {
+            if let Some(pivot) = pivot {
+                for (&m, rec) in pivot.marks.iter().zip(marked.iter_mut()) {
+                    if m == i {
+                        *rec = lens;
+                    }
+                }
+            }
         }
-        let lo = if i == 1 { 1.0 - ends.trail } else { 0.0 };
-        let hi = if i + 1 == self.n_drawn {
-            ends.lead
-        } else {
-            1.0
-        };
-        (lo > 0.0 || hi < 1.0).then_some((lo, hi))
     }
 
     /// Unit right normal of a tangent.
@@ -474,10 +602,6 @@ impl<'a> Band<'a> {
             return;
         }
         let miter_ok = 2.0 * hypot < (hypot + dot) * self.p.miter_limit * self.p.miter_limit;
-        if let Some((lo, hi)) = self.swing() {
-            self.swung_join(ab, cd, cross, dot, miter_ok, p0, n, lo, hi);
-            return;
-        }
         if self.p.raw_offset {
             // Fall through to the plain join emission below, which bevels
             // the inner side and leaves the overshoot loop the pruner needs.
@@ -501,7 +625,7 @@ impl<'a> Band<'a> {
         // Routing through the vertex adds the two strips instead. Miters
         // already route that way.
         let half = 0.5 * self.p.width();
-        if self.ends.is_some()
+        if self.dash
             && self.boundary.is_some()
             && (self.prev_chord < half || self.next_chord < half)
             && !(self.p.join == Join::Miter && miter_ok)
@@ -564,161 +688,6 @@ impl<'a> Band<'a> {
                     }
                 }
             }
-        }
-    }
-
-    /// The join at a corner a dash edge is rounding: only the part
-    /// `[lo, hi]` of the turn that the edge has swung through is drawn, as
-    /// the fan of that angle about the vertex cut out of the full join.
-    ///
-    /// Both boundaries route through the vertex, so the strips on either
-    /// side of it and the drawn part of the join add up under the nonzero
-    /// rule. The inner-side clip of one-sided bands is skipped for the same
-    /// reason: it assumes the strip after the corner is long enough to
-    /// cover what it cuts off the strip before.
-    ///
-    /// The caps on the swung cuts run out of the vertex and back as part of
-    /// the boundary, not as loops of their own: the fill mask of one-sided
-    /// dashes takes overlapping loops for a ring and leaves them unmasked.
-    #[allow(clippy::too_many_arguments)]
-    fn swung_join(
-        &mut self,
-        ab: Vec2,
-        cd: Vec2,
-        cross: f64,
-        dot: f64,
-        miter_ok: bool,
-        p0: Point,
-        n: Vec2,
-        lo: f64,
-        hi: f64,
-    ) {
-        let n_in = Self::unit_norm(ab);
-        let turn = math::atan2(cross, dot);
-        let BandParams {
-            d_left,
-            d_right,
-            join,
-            tolerance,
-            start_cap,
-            end_cap,
-            ..
-        } = self.p;
-        let boundary = self.boundary.unwrap_or(0);
-        let ends = self.ends.unwrap_or(DashEnds::CLEAR);
-        let lead = (boundary + 1 == self.n_drawn && ends.lead < 1.0).then_some(ends.lead);
-        let trail = (boundary == 1 && ends.trail < 1.0).then_some(ends.trail);
-        self.lead_reach = lead.or(self.lead_reach);
-        self.trail_reach = trail.or(self.trail_reach);
-        let Band {
-            left,
-            right,
-            scratch: caps,
-            ..
-        } = self;
-        caps.truncate(0);
-        caps.move_to(p0);
-        if let Some(t) = lead {
-            let cut = rotate(n_in, turn * t);
-            swung_cap(caps, p0, cut, d_left, d_right, end_cap, true, tolerance);
-        }
-        if let Some(t) = trail {
-            let cut = rotate(n_in, turn * (1.0 - t));
-            swung_cap(caps, p0, cut, d_left, d_right, start_cap, false, tolerance);
-        }
-        // The loops hang off the left boundary, or off the right one when the
-        // left is the source path itself. The right boundary is emitted
-        // reversed, so it takes them reversed.
-        let mut caps = (caps.elements().len() > 1).then_some(caps.elements());
-        let host_left = d_left > 0.0;
-        let mut visit = |side: &mut BezPath, is_left: bool| {
-            continue_to(side, p0);
-            if is_left == host_left {
-                if let Some(els) = caps.take() {
-                    if is_left {
-                        side.extend(els[1..].iter().copied());
-                    } else {
-                        extend_reversed(side, els);
-                    }
-                }
-            }
-        };
-        // The join sits on the outer side of the turn, the side the round
-        // join draws its arc on.
-        let outer_left = turn > 0.0;
-        let (outer, inner, d_out, d_in, sign) = if outer_left {
-            (&mut **left, &mut **right, d_left, d_right, -1.0)
-        } else {
-            (&mut **right, &mut **left, d_right, d_left, 1.0)
-        };
-        if d_in > 0.0 {
-            visit(inner, !outer_left);
-            inner.line_to(p0 - sign * d_in * n);
-        }
-        if d_out <= 0.0 {
-            return;
-        }
-        // The outer boundary sits at `a`, the end of the incoming strip; the
-        // outgoing strip starts at `b`.
-        let a = p0 + sign * d_out * n_in;
-        let b = p0 + sign * d_out * n;
-        if hi <= lo {
-            visit(outer, outer_left);
-            outer.line_to(b);
-            return;
-        }
-        // The join's outline as a function of the swing `u ∈ [0, 1]`: where
-        // the ray from the vertex at that swing leaves the join.
-        let hit = |u: f64, from: Point, to: Point| -> Point {
-            let dir = sign * rotate(n_in, turn * u);
-            let edge = to - from;
-            let s = (from - p0).cross(edge) / dir.cross(edge);
-            if s.is_finite() { p0 + s * dir } else { p0 }
-        };
-        let miter = (join == Join::Miter && miter_ok).then(|| {
-            let h = ab.cross(b - a) / cross;
-            b - cd * h
-        });
-        match (join, miter) {
-            (Join::Round, _) => {
-                // The frames of `round_join` and `round_join_rev`.
-                let (norm, angle, rev) = if outer_left {
-                    (d_out * n, turn, false)
-                } else {
-                    (-d_out * n, -turn, true)
-                };
-                let start = PI - angle + angle * lo;
-                let map = arc_frame(p0, norm, rev);
-                if lo > 0.0 {
-                    visit(outer, outer_left);
-                    outer.line_to(map * Point::new(math::cos(start), math::sin(start)));
-                }
-                unit_arc(tolerance, start, angle * (hi - lo), |p1, p2, p3| {
-                    outer.curve_to(map * p1, map * p2, map * p3);
-                });
-            }
-            (_, Some(m)) => {
-                let on_kite = |u: f64| if u <= 0.5 { hit(u, a, m) } else { hit(u, m, b) };
-                if lo > 0.0 {
-                    visit(outer, outer_left);
-                    outer.line_to(on_kite(lo));
-                }
-                if lo < 0.5 && hi > 0.5 {
-                    outer.line_to(m);
-                }
-                outer.line_to(if hi < 1.0 { on_kite(hi) } else { b });
-            }
-            _ => {
-                if lo > 0.0 {
-                    visit(outer, outer_left);
-                    outer.line_to(hit(lo, a, b));
-                }
-                outer.line_to(if hi < 1.0 { hit(hi, a, b) } else { b });
-            }
-        }
-        if hi < 1.0 {
-            visit(outer, outer_left);
-            outer.line_to(b);
         }
     }
 
@@ -800,54 +769,246 @@ impl<'a> Band<'a> {
         }
         let tol = self.p.tolerance;
         let half = 0.5 * self.p.width();
-        let lead = self.lead_reach.take();
-        let trail = self.trail_reach.take();
+        // A dash edge going round a corner ends in a slanted cut, and its
+        // cap sits across that cut, facing the way the cut has turned.
+        let [cap_start, cap_end] = self.pivot();
         self.out.extend(self.left.iter());
 
         let right_els = self.right.elements();
         let right_end = right_els[right_els.len() - 1].end_point().unwrap();
-        // End cap across the band cross-section. While the edge rounds a
-        // corner, the swung cut carries the full cap and this one grows in
-        // from nothing. A centered round cap needs no growing: the round
-        // cap on the swung cut already covers it.
-        let n_end = Self::unit_norm(self.last_tan);
-        let mid_end = self.last_pt + 0.5 * (self.p.d_right - self.p.d_left) * n_end;
-        let cap_n_end = -half * n_end; // current point (left end) minus midpoint
-        let centered = self.p.d_left == self.p.d_right;
-        match self.p.end_cap {
-            Cap::Butt => self.out.line_to(right_end),
-            Cap::Round if centered || lead.is_none() => {
-                round_cap(self.out, tol, mid_end, cap_n_end);
-            }
-            Cap::Round => grown_round_cap(self.out, tol, mid_end, cap_n_end, lead.unwrap_or(1.0)),
-            Cap::Square => {
-                let reach = lead.unwrap_or(1.0);
-                square_cap(self.out, false, mid_end, cap_n_end, reach);
+        let shift = 0.5 * (self.p.d_right - self.p.d_left);
+        if let Some((fwd, on_path)) = cap_end {
+            let left_end = self.left.elements().last().and_then(|el| el.end_point());
+            let cut = Cut {
+                from: left_end.unwrap(),
+                to: right_end,
+                on_path,
+                shift,
+            };
+            cut.cap(self.out, self.p.end_cap, tol, half, fwd, false);
+        } else {
+            // End cap across the band cross-section.
+            let n_end = Self::unit_norm(self.last_tan);
+            let mid_end = self.last_pt + 0.5 * (self.p.d_right - self.p.d_left) * n_end;
+            let cap_n_end = -half * n_end; // current point (left end) minus midpoint
+            match self.p.end_cap {
+                Cap::Butt => self.out.line_to(right_end),
+                Cap::Round => round_cap(self.out, tol, mid_end, cap_n_end),
+                Cap::Square => square_cap(self.out, false, mid_end, cap_n_end),
             }
         }
         extend_reversed(self.out, right_els);
         // Start cap; the current point is the right boundary's start.
-        let n0 = self.start_norm;
-        let mid_start = self.start_pt + 0.5 * (self.p.d_right - self.p.d_left) * n0;
-        let cap_n_start = half * n0;
-        match self.p.start_cap {
-            Cap::Butt => self.out.close_path(),
-            Cap::Round if centered || trail.is_none() => {
-                round_cap(self.out, tol, mid_start, cap_n_start);
-                self.out.close_path();
-            }
-            Cap::Round => {
-                let reach = trail.unwrap_or(1.0);
-                grown_round_cap(self.out, tol, mid_start, cap_n_start, reach);
-                self.out.close_path();
-            }
-            Cap::Square => {
-                let reach = trail.unwrap_or(1.0);
-                square_cap(self.out, true, mid_start, cap_n_start, reach);
+        if let Some((fwd, on_path)) = cap_start {
+            let left_start = self.left.elements().first().and_then(|el| el.end_point());
+            let cut = Cut {
+                from: right_els[0].end_point().unwrap(),
+                to: left_start.unwrap(),
+                on_path,
+                shift: -shift,
+            };
+            cut.cap(self.out, self.p.start_cap, tol, half, fwd, true);
+        } else {
+            let n0 = self.start_norm;
+            let mid_start = self.start_pt + 0.5 * (self.p.d_right - self.p.d_left) * n0;
+            let cap_n_start = half * n0;
+            match self.p.start_cap {
+                Cap::Butt => self.out.close_path(),
+                Cap::Round => {
+                    round_cap(self.out, tol, mid_start, cap_n_start);
+                    self.out.close_path();
+                }
+                Cap::Square => square_cap(self.out, true, mid_start, cap_n_start),
             }
         }
+
         self.left.truncate(0);
         self.right.truncate(0);
+    }
+
+    /// Cut the dash's boundaries back to its pivoting edges. Returns, for
+    /// the start and the end edge, the unit direction its cap faces and
+    /// where its cut crosses the path, or `None` where the edge is not
+    /// pivoting and keeps its usual cap.
+    ///
+    /// For each pivot, the run covers the corner's whole window. The inner
+    /// side first goes straight across the inner corner: its stretch
+    /// between the marks at `−a` and `+a` becomes a line, which for line
+    /// neighbours is the corner itself, where the two inner edges meet.
+    /// The inner edge then ends where [`Pivot::inner_at`] puts the cut's
+    /// inner end, and the outer edge where the cut through that point,
+    /// turned by [`Pivot::turned`], meets it.
+    fn pivot(&mut self) -> [Option<(Vec2, Point)>; 2] {
+        if self.pivots == [None, None] {
+            return [None, None];
+        }
+        // Marks at the run's end.
+        let lens = (self.left.elements().len(), self.right.elements().len());
+        for (pivot, marked) in self.pivots.iter().zip(&mut self.marked) {
+            if let Some(pivot) = pivot {
+                for (&m, rec) in pivot.marks.iter().zip(marked.iter_mut()) {
+                    if m == usize::MAX {
+                        *rec = lens;
+                    }
+                }
+            }
+        }
+        // Lines an ulp or so long, as where an offset curve heals onto the
+        // next, have no direction the fill mask could judge them by.
+        for left in [true, false] {
+            let side = if left {
+                &mut *self.left
+            } else {
+                &mut *self.right
+            };
+            let mut i = 1;
+            while i < side.elements().len() {
+                let els = side.elements();
+                let (Some(p0), PathEl::LineTo(p1)) = (els[i - 1].end_point(), els[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let gap = p1 - p0;
+                if math::hypot(gap.x, gap.y) > SLIVER * (1.0 + p1.to_vec2().hypot()) {
+                    i += 1;
+                    continue;
+                }
+                let n = els.len();
+                side.elements_mut().copy_within(i + 1..n, i);
+                side.truncate(n - 1);
+                for marked in &mut self.marked {
+                    for rec in marked.iter_mut() {
+                        let m = if left { &mut rec.0 } else { &mut rec.1 };
+                        if *m > i {
+                            *m -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The inner corners. The end's first: its stretch lies after the
+        // start's, so straightening it leaves the start's marks as they
+        // are. Both edges in one window share one corner.
+        let same = matches!(self.pivots, [Some(s), Some(e)] if s.marks == e.marks);
+        for k in [1, 0] {
+            let Some(pivot) = self.pivots[k] else {
+                continue;
+            };
+            if k == 0 && same {
+                continue;
+            }
+            let pick = |rec: (usize, usize)| if pivot.inner_left { rec.0 } else { rec.1 };
+            let (m1, m2) = (pick(self.marked[k][1]), pick(self.marked[k][2]));
+            if m2 <= m1 || m1 == 0 {
+                continue;
+            }
+            let side = if pivot.inner_left {
+                &mut *self.left
+            } else {
+                &mut *self.right
+            };
+            let shift = straighten(side, m1, m2);
+            for marked in &mut self.marked {
+                for rec in marked.iter_mut() {
+                    let m = if pivot.inner_left {
+                        &mut rec.0
+                    } else {
+                        &mut rec.1
+                    };
+                    if *m >= m2 {
+                        *m = m.wrapping_add_signed(shift);
+                    }
+                }
+            }
+        }
+        // The inner edge's lengths across each window, measured before
+        // anything is cut.
+        let mut track = [[0.0; 3]; 2];
+        for (k, track) in track.iter_mut().enumerate() {
+            let Some(pivot) = self.pivots[k] else {
+                continue;
+            };
+            let els = self.inner(pivot).elements();
+            let [ws, a1, a2, we] = self.marked[k].map(|rec| pivot.pick(rec));
+            let span = |from: usize, to: usize| {
+                if from == 0 || to > els.len() || to < from {
+                    0.0
+                } else {
+                    drawn_len(&els[from - 1..to])
+                }
+            };
+            *track = [span(ws, a1), span(a1, a2), span(a2, we)];
+        }
+        // Cut each edge back to its cut. The end first, so the start's
+        // indices still hold.
+        let width = self.p.width();
+        let mut caps = [None, None];
+        for k in [1, 0] {
+            let Some(pivot) = self.pivots[k] else {
+                continue;
+            };
+            let at_inner = pivot.inner_at(pivot.x, track[k]);
+            let ws_in = pivot.pick(self.marked[k][0]);
+            let out_dir = if pivot.inner_left {
+                Self::unit_norm(pivot.t_start)
+            } else {
+                -Self::unit_norm(pivot.t_start)
+            };
+            let dir = rotate(out_dir, pivot.turned(pivot.x, width));
+            let reach = 4.0 * (width + pivot.before + pivot.after);
+            let (inner, outer) = if pivot.inner_left {
+                (&mut *self.left, &mut *self.right)
+            } else {
+                (&mut *self.right, &mut *self.left)
+            };
+            let (at, far) = if k == 1 {
+                let window = drawn_len(&inner.elements()[ws_in.max(1) - 1..]);
+                trim_back(inner, window - at_inner);
+                let at = inner.elements().last().and_then(|el| el.end_point());
+                if let Some((i, t)) = at.and_then(|at| ray_hit(outer, at, dir, reach)) {
+                    cut_back(outer, i, t);
+                }
+                (at, outer.elements().last().and_then(|el| el.end_point()))
+            } else {
+                // The run may start before the window, to cover a square
+                // cap's reach.
+                let lead_in = drawn_len(&inner.elements()[..ws_in.max(1)]);
+                trim_front(inner, lead_in + at_inner);
+                let at = inner.elements().first().and_then(|el| el.end_point());
+                if let Some((i, t)) = at.and_then(|at| ray_hit(outer, at, dir, reach)) {
+                    cut_front(outer, i, t);
+                }
+                (at, outer.elements().first().and_then(|el| el.end_point()))
+            };
+            let (Some(at), Some(far)) = (at, far) else {
+                continue;
+            };
+            // A one-sided band's end on the path is on the path already.
+            let (left, right) = if pivot.inner_left {
+                (at, far)
+            } else {
+                (far, at)
+            };
+            let on_path = if self.p.d_left == 0.0 {
+                left
+            } else if self.p.d_right == 0.0 {
+                right
+            } else {
+                pivot.on_path(at, far)
+            };
+            let ahead = pivot.ahead(pivot.x, width);
+            caps[k] = Some((if k == 1 { ahead } else { -ahead }, on_path));
+        }
+        caps
+    }
+
+    /// The edge on the inside of `pivot`'s turn.
+    fn inner(&self, pivot: Pivot) -> &BezPath {
+        if pivot.inner_left {
+            self.left
+        } else {
+            self.right
+        }
     }
 
     /// Close out a closed subpath: two contours, left forward and right
@@ -936,13 +1097,13 @@ pub(crate) fn tangents(seg: &PathSeg) -> (Vec2, Vec2) {
     }
 }
 
-/// The drawing elements of `els` that [`Band::run`] expands, as segments.
-/// The gates are the same as there, so the count is the number of joins
-/// between them plus one.
-pub(crate) fn drawn_segments(els: &[PathEl]) -> impl Iterator<Item = PathSeg> + '_ {
+/// The drawing elements of `els` that [`Band::run`] expands, as segments
+/// with their indices in `els`. The gates are the same as there, so the
+/// count is the number of joins between them plus one.
+pub(crate) fn drawn_segments(els: &[PathEl]) -> impl Iterator<Item = (usize, PathSeg)> + '_ {
     let mut start = Point::ORIGIN;
     let mut last = Point::ORIGIN;
-    els.iter().filter_map(move |&el| {
+    els.iter().enumerate().filter_map(move |(i, &el)| {
         let p0 = last;
         let seg = match el {
             PathEl::MoveTo(p) => {
@@ -963,7 +1124,7 @@ pub(crate) fn drawn_segments(els: &[PathEl]) -> impl Iterator<Item = PathSeg> + 
         if let Some(seg) = &seg {
             last = seg.end();
         }
-        seg
+        seg.map(|seg| (i, seg))
     })
 }
 
@@ -973,56 +1134,274 @@ pub(crate) fn rotate(v: Vec2, angle: f64) -> Vec2 {
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
+/// The segment `el` draws from `p0`, if it draws one.
+pub(crate) fn seg_from(p0: Point, el: PathEl) -> Option<PathSeg> {
+    match el {
+        PathEl::LineTo(p1) => Some(PathSeg::Line(Line::new(p0, p1))),
+        PathEl::QuadTo(p1, p2) => Some(PathSeg::Quad(QuadBez::new(p0, p1, p2))),
+        PathEl::CurveTo(p1, p2, p3) => Some(PathSeg::Cubic(CubicBez::new(p0, p1, p2, p3))),
+        PathEl::MoveTo(_) | PathEl::ClosePath => None,
+    }
+}
+
+/// Arc-length accuracy for measuring and trimming a band's edge.
+const TRIM_ACCURACY: f64 = 1e-6;
+
+/// How short, relative to its element, a piece left by a cut may be before
+/// it counts as none. A sliver an ulp or so long at the end of a band's
+/// edge has no direction to speak of, and the fill mask would judge which
+/// side it is on by rounding.
+const SLIVER: f64 = 1e-9;
+
+/// `t` on `[0, 1]`, snapped to either end within [`SLIVER`].
+fn snap(t: f64) -> f64 {
+    if t <= SLIVER {
+        0.0
+    } else if t >= 1.0 - SLIVER {
+        1.0
+    } else {
+        t
+    }
+}
+
+/// The length drawn by `els[1..]`, starting from where `els[0]` ends.
+fn drawn_len(els: &[PathEl]) -> f64 {
+    let Some(mut p0) = els.first().and_then(|el| el.end_point()) else {
+        return 0.0;
+    };
+    let mut len = 0.0;
+    for &el in &els[1..] {
+        if let Some(seg) = seg_from(p0, el) {
+            len += math::arclen(&seg, TRIM_ACCURACY);
+        }
+        if let Some(p) = el.end_point() {
+            p0 = p;
+        }
+    }
+    len
+}
+
+/// Cut `len` of arc length off the end of the open run `side`, keeping at
+/// least its first point.
+fn trim_back(side: &mut BezPath, mut len: f64) {
+    while len > 0.0 {
+        let els = side.elements();
+        let n = els.len();
+        if n < 2 {
+            return;
+        }
+        let p0 = els[n - 2].end_point().unwrap_or(Point::ORIGIN);
+        let Some(seg) = seg_from(p0, els[n - 1]) else {
+            return;
+        };
+        let seg_len = math::arclen(&seg, TRIM_ACCURACY);
+        if seg_len <= len + SLIVER * seg_len.max(1.0) {
+            side.truncate(n - 1);
+            len -= seg_len;
+            continue;
+        }
+        if len > SLIVER * seg_len.max(1.0) {
+            let t = seg.inv_arclen(seg_len - len, TRIM_ACCURACY);
+            side.elements_mut()[n - 1] = seg_el(&seg.subsegment(0.0..t));
+        }
+        return;
+    }
+}
+
+/// Cut `len` of arc length off the start of the open run `side`, keeping
+/// at least its last point.
+fn trim_front(side: &mut BezPath, mut len: f64) {
+    if len <= 0.0 {
+        return;
+    }
+    let els = side.elements();
+    let Some(mut p0) = els.first().and_then(|el| el.end_point()) else {
+        return;
+    };
+    let mut cut = (els.len() - 1, 1.0);
+    for (i, &el) in els.iter().enumerate().skip(1) {
+        let Some(seg) = seg_from(p0, el) else {
+            return;
+        };
+        let seg_len = math::arclen(&seg, TRIM_ACCURACY);
+        if seg_len > len + SLIVER * seg_len.max(1.0) {
+            cut = (i, seg.inv_arclen(len, TRIM_ACCURACY));
+            break;
+        }
+        len -= seg_len;
+        p0 = seg.end();
+    }
+    cut_front(side, cut.0, cut.1);
+}
+
+/// Replace the elements `m1..m2` of `side` with a line to where they end,
+/// and return how far that moves the elements after them.
+fn straighten(side: &mut BezPath, m1: usize, m2: usize) -> isize {
+    let els = side.elements();
+    let n = els.len();
+    let (Some(from), Some(to)) = (els[m1 - 1].end_point(), els[m2 - 1].end_point()) else {
+        return 0;
+    };
+    // Where the two inner edges meet in one point, as at a symmetric
+    // corner, rounding still leaves them apart by an ulp or so, and a line
+    // that short has no direction the fill mask could judge it by.
+    let gap = to - from;
+    let added = usize::from(math::hypot(gap.x, gap.y) > SLIVER * (1.0 + to.to_vec2().hypot()));
+    let els = side.elements_mut();
+    if added == 1 {
+        els[m1] = PathEl::LineTo(to);
+    }
+    els.copy_within(m2..n, m1 + added);
+    side.truncate(n - (m2 - m1 - added));
+    added as isize - (m2 - m1) as isize
+}
+
+/// The first place, along the ray from `at` in direction `dir` (a unit
+/// vector) no further than `reach`, where `side` crosses it, as an element
+/// index and a parameter on it.
+fn ray_hit(side: &BezPath, at: Point, dir: Vec2, reach: f64) -> Option<(usize, f64)> {
+    let els = side.elements();
+    let line = Line::new(at, at + reach * dir);
+    let mut best: Option<(f64, usize, f64)> = None;
+    for i in 1..els.len() {
+        let Some(p0) = els[i - 1].end_point() else {
+            continue;
+        };
+        let Some(seg) = seg_from(p0, els[i]) else {
+            continue;
+        };
+        for hit in seg.intersect_line(line) {
+            if best.is_none_or(|(t, ..)| hit.line_t < t) {
+                best = Some((hit.line_t, i, hit.segment_t));
+            }
+        }
+    }
+    best.map(|(_, i, t)| (i, t))
+}
+
+/// Cut `side` off at parameter `t` of its drawing element `i`.
+fn cut_back(side: &mut BezPath, i: usize, t: f64) {
+    let t = snap(t);
+    let els = side.elements();
+    let (Some(p0), Some(&el)) = (els[i - 1].end_point(), els.get(i)) else {
+        return;
+    };
+    let Some(seg) = seg_from(p0, el) else {
+        return;
+    };
+    if t <= 0.0 {
+        side.truncate(i);
+        return;
+    }
+    side.truncate(i + 1);
+    if t < 1.0 {
+        side.elements_mut()[i] = seg_el(&seg.subsegment(0.0..t));
+    }
+}
+
+/// Cut everything before parameter `t` of its drawing element `i` off the
+/// start of `side`.
+fn cut_front(side: &mut BezPath, i: usize, t: f64) {
+    let t = snap(t);
+    let els = side.elements();
+    let n = els.len();
+    let (Some(p0), Some(&el)) = (els[i - 1].end_point(), els.get(i)) else {
+        return;
+    };
+    let Some(seg) = seg_from(p0, el) else {
+        return;
+    };
+    let head = if t >= 1.0 {
+        [Some(PathEl::MoveTo(seg.end())), None]
+    } else if t <= 0.0 {
+        [Some(PathEl::MoveTo(p0)), Some(el)]
+    } else {
+        let rest = seg.subsegment(t..1.0);
+        [Some(PathEl::MoveTo(rest.start())), Some(seg_el(&rest))]
+    };
+    let kept = 1 + usize::from(head[1].is_some());
+    let els = side.elements_mut();
+    els.copy_within(i + 1..n, kept);
+    for (slot, el) in els.iter_mut().zip(head.into_iter().flatten()) {
+        *slot = el;
+    }
+    side.truncate(kept + n - i - 1);
+}
+
+/// A dash's slanted end, from `from`, where the output is, to `to`.
+struct Cut {
+    from: Point,
+    to: Point,
+    /// Where the cut crosses the path.
+    on_path: Point,
+    /// How far along the cut, towards `to`, the band's middle is from the
+    /// path.
+    shift: f64,
+}
+
+impl Cut {
+    /// Draw the cut with `cap` on it, facing `fwd`, a unit vector. A round
+    /// cap is the half ellipse over the whole cut, `half` deep. A square
+    /// cap is as wide as the band and `half` deep, set where the band's
+    /// middle crosses the cut, and the rest of the cut is butt. Where the
+    /// cut is square to the band, both are the usual caps exactly. `close`
+    /// ends a start cap, back at the run's first point.
+    fn cap(&self, out: &mut BezPath, cap: Cap, tolerance: f64, half: f64, fwd: Vec2, close: bool) {
+        let along = self.to - self.from;
+        let len = math::hypot(along.x, along.y);
+        let depth = half * fwd;
+        match cap {
+            Cap::Square if len > 0.0 => {
+                let u = along * (1.0 / len);
+                let mid = self.on_path + self.shift * u;
+                let (a, b) = (mid - half * u, mid + half * u);
+                if a != self.from {
+                    out.line_to(a);
+                }
+                out.line_to(a + depth);
+                out.line_to(b + depth);
+                out.line_to(b);
+            }
+            Cap::Round if len > 0.0 => {
+                let mid = self.from.midpoint(self.to);
+                let across = self.from - mid;
+                let m = Affine::new([across.x, across.y, depth.x, depth.y, mid.x, mid.y]);
+                unit_arc(tolerance, 0.0, PI, |p1, p2, p3| {
+                    out.curve_to(m * p1, m * p2, m * p3);
+                });
+                // End exactly on the cut's end. An ulp short, the outline
+                // would close with an edge too short to have a side.
+                if let Some(PathEl::CurveTo(_, _, end)) = out.elements_mut().last_mut() {
+                    *end = self.to;
+                }
+                if close {
+                    out.close_path();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if close {
+            out.close_path();
+        } else {
+            out.line_to(self.to);
+        }
+    }
+}
+
+/// The drawing element of `seg`.
+pub(crate) fn seg_el(seg: &PathSeg) -> PathEl {
+    match *seg {
+        PathSeg::Line(l) => PathEl::LineTo(l.p1),
+        PathSeg::Quad(q) => PathEl::QuadTo(q.p1, q.p2),
+        PathSeg::Cubic(c) => PathEl::CurveTo(c.p1, c.p2, c.p3),
+    }
+}
+
 /// Continue `side` to `pt`, unless it already ends there.
 fn continue_to(side: &mut BezPath, pt: Point) {
     if side.elements().last().and_then(|el| el.end_point()) != Some(pt) {
         side.line_to(pt);
-    }
-}
-
-/// Append to `out`, which ends at the vertex `p0`, a loop out of the vertex
-/// and back around the cap on a swung cut: the band's cross-section at the
-/// vertex with unit right normal `n`. The cap faces forwards along the
-/// swung direction for a dash's end, backwards for its start, and the loop
-/// winds like the band.
-#[allow(clippy::too_many_arguments)]
-fn swung_cap(
-    out: &mut BezPath,
-    p0: Point,
-    n: Vec2,
-    d_left: f64,
-    d_right: f64,
-    cap: Cap,
-    forward: bool,
-    tolerance: f64,
-) {
-    let half = 0.5 * (d_left + d_right);
-    let mid = p0 + 0.5 * (d_right - d_left) * n;
-    // From the midpoint to where the cap starts: the left boundary for an
-    // end cap, the right one for a start cap, as in `finish_open`.
-    let norm = if forward { -half * n } else { half * n };
-    // A one-sided cut has the vertex at one end. The loop then starts or
-    // ends there rather than running out to it along nothing.
-    let (d_from, d_to) = if forward {
-        (d_left, d_right)
-    } else {
-        (d_right, d_left)
-    };
-    match cap {
-        Cap::Butt => return,
-        Cap::Round | Cap::Square => {
-            if d_from > 0.0 {
-                out.line_to(mid + norm);
-            }
-            if cap == Cap::Round {
-                round_cap(out, tolerance, mid, norm);
-            } else {
-                square_cap(out, false, mid, norm, 1.0);
-            }
-        }
-    }
-    if d_to > 0.0 {
-        out.line_to(p0);
     }
 }
 
@@ -1061,31 +1440,10 @@ pub(crate) fn round_cap(out: &mut BezPath, tolerance: f64, center: Point, norm: 
     round_join(out, tolerance, center, norm, PI);
 }
 
-/// A round cap squashed to `reach` times the radius past the cut: half an
-/// ellipse, down to a butt end at `0`. Same `norm` convention as
-/// [`round_cap`].
-fn grown_round_cap(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, reach: f64) {
-    if reach <= 0.0 {
-        out.line_to(center - norm);
-        return;
-    }
-    let a = Affine::new([
-        norm.x,
-        norm.y,
-        -norm.y * reach,
-        norm.x * reach,
-        center.x,
-        center.y,
-    ]);
-    unit_arc(tolerance, 0.0, PI, |p1, p2, p3| {
-        out.curve_to(a * p1, a * p2, a * p3);
-    });
-}
-
 /// Arc on the left boundary from the previous normal to `norm`, sweeping
 /// `angle` around `center`. Ported from kurbo.
 fn round_join(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, angle: f64) {
-    let a = arc_frame(center, norm, false);
+    let a = Affine::new([norm.x, norm.y, -norm.y, norm.x, center.x, center.y]);
     unit_arc(tolerance, PI - angle, angle, |p1, p2, p3| {
         out.curve_to(a * p1, a * p2, a * p3);
     });
@@ -1093,21 +1451,10 @@ fn round_join(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, angl
 
 /// Mirror-image of [`round_join`] for the right boundary.
 fn round_join_rev(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, angle: f64) {
-    let a = arc_frame(center, norm, true);
+    let a = Affine::new([norm.x, norm.y, norm.y, -norm.x, center.x, center.y]);
     unit_arc(tolerance, PI - angle, angle, |p1, p2, p3| {
         out.curve_to(a * p1, a * p2, a * p3);
     });
-}
-
-/// The map from the unit circle to a join arc about `center`: local angle
-/// `π` lands on `center − norm`, and `rev` mirrors the sweep for the right
-/// boundary.
-fn arc_frame(center: Point, norm: Vec2, rev: bool) -> Affine {
-    if rev {
-        Affine::new([norm.x, norm.y, norm.y, -norm.x, center.x, center.y])
-    } else {
-        Affine::new([norm.x, norm.y, -norm.y, norm.x, center.x, center.y])
-    }
 }
 
 /// The unit circle from `start` sweeping `sweep` radians as cubics, cut as
@@ -1133,15 +1480,11 @@ fn unit_arc(tolerance: f64, start: f64, sweep: f64, mut curve: impl FnMut(Point,
     }
 }
 
-/// Square cap. Same `norm` convention as [`round_cap`]. It reaches `reach`
-/// times the radius past the cut: `1` for a full cap, less while a dash
-/// edge is rounding a corner, and `0` is a butt end.
-pub(crate) fn square_cap(out: &mut BezPath, close: bool, center: Point, norm: Vec2, reach: f64) {
+/// Square cap. Same `norm` convention as [`round_cap`].
+pub(crate) fn square_cap(out: &mut BezPath, close: bool, center: Point, norm: Vec2) {
     let a = Affine::new([norm.x, norm.y, -norm.y, norm.x, center.x, center.y]);
-    if reach > 0.0 {
-        out.line_to(a * Point::new(1.0, reach));
-        out.line_to(a * Point::new(-1.0, reach));
-    }
+    out.line_to(a * Point::new(1.0, 1.0));
+    out.line_to(a * Point::new(-1.0, 1.0));
     if close {
         out.close_path();
     } else {

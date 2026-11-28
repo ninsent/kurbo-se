@@ -2,6 +2,67 @@
 
 This changelog follows <https://keepachangelog.com/en/>.
 
+## 0.2.2 (2026-11-29)
+
+### Changed
+
+- Dashes now go round corners as a window onto the solid stroke, instead
+  of drawing part of the join. 0.2.1 stopped dashes flashing at corners,
+  but its partly drawn join left a wedge of the corner empty, and a dash
+  edge seemed to stop at the vertex before it turned. Now, near a corner,
+  a dash edge is a straight cut from the stroke's inner edge to its outer
+  edge. The cut stays square to the path until its inner end reaches the
+  inner corner, where the two inner edges meet. It then turns about that
+  point until it is square to the outgoing segment, its outer end going
+  round the join, and moves on. The turn is eased: the outer end keeps the
+  speed it came with at both ends of the turn and goes faster in between.
+  The dash is therefore always exactly a stretch of the solid stroke. No
+  gaps open, nothing leans out, and the corner keeps the join's own shape.
+- The inner corner lies `d·tan(θ/2)` from the vertex, for a turn of `θ`
+  with the inner edge `d` off the path. A centered stroke therefore turns
+  a right angle over half a width either side of the vertex, and sharper
+  corners turn over longer stretches. Where the inner edge is the path
+  itself, as for an outside stroke at a convex corner or an inside stroke
+  at a reflex one, the turning point is the vertex. There the dash's end
+  on the path stops at the vertex for `d_out·tan(θ/2)` while the cut
+  sweeps round the join, then catches up over twice that. The dash looks
+  shorter while it waits. Two corners share a segment between them by what
+  each needs.
+- At needle-sharp corners, where the inner edges meet more than one and a
+  half widths from the vertex, or where the segments are too short to
+  reach that point, a dash keeps the 0.2.0 behaviour. Turning about so
+  distant a point would draw every dash near the corner as a long sliver.
+  Centered strokes reach that limit at a turn of about 143°, a 37° point.
+  One-sided strokes reach it at about 113° when the band is on the inside
+  of the turn. Where the inner edge is the path, the wait at the vertex is
+  at most one and a half widths.
+- Square dash caps at corners are the band's own extension: a
+  square-capped dash is the butt dash half a width longer at each end, so
+  near a corner its cap follows the stroke too, and no longer sticks out.
+  Round dash caps on a turning edge are the usual half circle, turned with
+  the cut. Centered strokes with round joins and round dash caps were
+  already continuous and are unchanged.
+- Inside and outside dashes turn the same way. Their edge on the path
+  stays on the path, with or without a fill mask.
+- Dashed output changes near corners, in outline and in region. Solid
+  strokes are unchanged.
+- Cost: a dash with an edge near a corner now expands over the whole
+  corner. A dashed star with a 12/7 pattern, where most dashes are near a
+  corner, takes 13 µs per stroke centered, up from 2.8, and 76 µs inside,
+  up from 68. Paths without corners cost within 3% of before.
+
+### Fixed
+
+- Outside dashes with bevel joins: at a reflex corner, the dash end jumped
+  (by 5.7 units² on a star) as it crossed the point where the band's inner
+  side could be clipped exactly. That point now lies inside the corner's
+  window, where the run always covers the whole corner. Present since
+  0.2.0.
+- A dash that starts or ends exactly on a corner no longer draws a stray
+  cap or join. kurbo can begin such a dash an ulp before the vertex, and
+  the band capped it across that sliver, whose direction is rounding
+  noise. Pieces that short are now dropped from the ends of a dash.
+
 ## 0.2.1 (2026-11-28)
 
 ### Fixed

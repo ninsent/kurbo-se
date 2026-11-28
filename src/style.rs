@@ -76,10 +76,12 @@ pub struct DashStyle {
     /// cap. Zero-length dashes render as dots: a circle for `Round`, an
     /// oriented square for `Square`. `Butt` renders nothing for them.
     ///
-    /// Where a dash edge has just rounded a corner, within half the width
-    /// past it, the cap swings about the vertex with the edge, so it turns
-    /// continuously as the offset moves. Square dots turn with the path
-    /// through a corner too.
+    /// Near a corner, a dash edge turns with the corner: it is a straight
+    /// cut across the stroke that pivots on the corner's inner point, so
+    /// the dash stays a stretch of the solid stroke as the offset moves.
+    /// There a square cap extends the dash along the stroke, and a round
+    /// one turns with the cut. Square dots turn with the path through a
+    /// corner too.
     ///
     /// Known limitation: a pattern whose single dash swallows an entire
     /// closed contour (dash length ≥ perimeter, zero gap) expands as an

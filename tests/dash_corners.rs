@@ -117,15 +117,129 @@ fn changed_area(path: &BezPath, other: &BezPath, bbox: Rect, n: usize) -> f64 {
 }
 
 /// Move a dash edge from `e − HAIR` to `e + HAIR` past `v` (negative `e` is
-/// before it) and return how much of the box around `v` changes. `edge_at`
-/// maps an edge position along the contour to the dash style that puts the
-/// edge there.
+/// before it) and return how much of a box around `v` and the edge
+/// changes. `edge_at` maps an edge position along the contour to the dash
+/// style that puts the edge there.
 fn jump(v: &Vertex, e: f64, style_at: impl Fn(f64) -> StrokeStyle) -> f64 {
     let star = star();
-    let bbox = Rect::from_center_size(v.at, (3.0 * WIDTH, 3.0 * WIDTH));
+    // Boxes around the vertex and around the edge, sampled as finely as
+    // `GRID` samples `3·WIDTH`, but no finer than 160 samples a side. A
+    // continuous move by a hair flips no more than a cell or two even then.
+    let around = |p: Point| Rect::from_center_size(p, (3.0 * WIDTH, 3.0 * WIDTH));
+    let bbox = around(v.at).union(around(v.at + edge_dir(v, e) * e.abs()));
+    let n = (GRID as f64 * bbox.width().max(bbox.height()) / (3.0 * WIDTH)).ceil() as usize;
+    let n = n.min(160);
     let before = stroke_aligned(&star, &style_at(v.s + e - HAIR), 1e-3);
     let after = stroke_aligned(&star, &style_at(v.s + e + HAIR), 1e-3);
-    changed_area(&before, &after, bbox, GRID)
+    changed_area(&before, &after, bbox, n)
+}
+
+/// The unit direction from `v` along the contour to an edge `e` past it.
+fn edge_dir(v: &Vertex, e: f64) -> Vec2 {
+    let pts: Vec<Point> = star()
+        .elements()
+        .iter()
+        .filter_map(|el| el.end_point())
+        .collect();
+    let k = pts.iter().position(|p| (*p - v.at).hypot() < 1e-9).unwrap();
+    let n = pts.len();
+    if e >= 0.0 {
+        (pts[(k + 1) % n] - v.at).normalize()
+    } else {
+        (pts[(k + n - 1) % n] - v.at).normalize()
+    }
+}
+
+/// A corner's window as the crate sets it (see `Pivot` in
+/// `src/expand.rs`), before it shares the edges with its neighbours: the
+/// pivot `a`, how far the run reaches `before` and `after` the vertex, and
+/// how long the cut's end on the path stops at the vertex. With `θ` the
+/// turn and `d_i`, `d_o` the distances of the band's inner and outer edges
+/// from the path:
+///
+/// - If `d_i > 0`, the cut turns about the inner corner, `a = d_i·tan(θ/2)`
+///   either side of the vertex, and the run reaches `a + max(a/2,
+///   d_i·sin θ − a)` either side.
+/// - If the inner edge is the path, the cut's end on the path stops at the
+///   vertex for `dwell = d_o·tan(θ/2)` while the cut turns, and catches up
+///   by `3·dwell`. The run starts `dwell/2` before the vertex.
+///
+/// Both `a` and `dwell` are at most one and a half widths. A corner whose
+/// inner corner lies further out keeps the plain run: `None`.
+fn wanted(tip: bool, alignment: StrokeAlignment) -> Option<[f64; 4]> {
+    let star = star();
+    let [t, r] = vertices(&star);
+    let v = if tip { t } else { r };
+    let pts: Vec<Point> = star
+        .elements()
+        .iter()
+        .filter_map(|el| el.end_point())
+        .collect();
+    let k = pts.iter().position(|p| (*p - v.at).hypot() < 1e-9).unwrap();
+    let n = pts.len();
+    let t_in = v.at - pts[(k + n - 1) % n];
+    let t_out = pts[(k + 1) % n] - v.at;
+    let turn = t_in.cross(t_out).atan2(t_in.dot(t_out)).abs();
+    let tan_half = (0.5 * turn).tan();
+    // The fill is on the inside of the turn at a tip and on the outside of
+    // it at a reflex corner.
+    let (d_in, d_out) = match alignment {
+        StrokeAlignment::Center => (HALF, HALF),
+        StrokeAlignment::Inside if tip => (WIDTH, 0.0),
+        StrokeAlignment::Outside if !tip => (WIDTH, 0.0),
+        _ => (0.0, WIDTH),
+    };
+    let most = 1.5 * WIDTH;
+    if d_in > 0.0 {
+        let a = d_in * tan_half;
+        let reach = a + (0.5 * a).max(d_in * turn.sin() - a);
+        (a <= most).then_some([a, reach, reach, 0.0])
+    } else {
+        let dwell = (d_out * tan_half).min(most);
+        Some([0.0, 0.5 * dwell, 3.0 * dwell, dwell])
+    }
+}
+
+/// Where the motion of a dash edge changes near `v`, for a band with
+/// `alignment`: where the cut starts and stops turning, both ends of the
+/// run's reach, and half a width outside them, where a square cap starts
+/// and stops reaching the window. Tips and reflex corners alternate on the
+/// star, and two windows on an edge share it in proportion to what each
+/// wants when they do not both fit.
+fn breakpoints(v: &Vertex, alignment: StrokeAlignment) -> Vec<f64> {
+    let star = star();
+    let pts: Vec<Point> = star
+        .elements()
+        .iter()
+        .filter_map(|el| el.end_point())
+        .collect();
+    let edge = (pts[1] - pts[0]).hypot();
+    let tip = v.name == "tip";
+    let Some([a, before, after, dwell]) = wanted(tip, alignment) else {
+        // The plain run: only the vertex and half a width either side.
+        return vec![-HALF, 0.0, HALF];
+    };
+    let [_, n_before, n_after, _] = wanted(!tip, alignment).unwrap_or([0.0; 4]);
+    let share = |mine: f64, other: f64| {
+        if mine + other <= edge {
+            mine
+        } else {
+            edge * mine / (mine + other)
+        }
+    };
+    let (room_in, room_out) = (share(before, n_after), share(after, n_before));
+    let (before, after, mut points) = if a > 0.0 {
+        let reach = after.min(room_in).min(room_out);
+        let a = a.min(reach);
+        (reach, reach, vec![-reach, -a, 0.0, a, reach])
+    } else {
+        let scale = (room_out / after).min(1.0);
+        let (after, dwell) = (after * scale, dwell * scale);
+        let before = before.min(room_in);
+        (before, after, vec![-before, 0.0, dwell, after])
+    };
+    points.extend([-before - HALF, after + HALF]);
+    points
 }
 
 /// The pattern `30, 20` with its offset chosen so that a dash's end, or its
@@ -138,29 +252,29 @@ fn dash_edge_at(s: f64, end: bool, base: &StrokeStyle, cap: Cap) -> StrokeStyle 
 }
 
 /// Every join and dash cap, at a tip and a reflex corner, with the dash's
-/// end and with its start crossing. The probed positions are the vertex,
-/// where the outline used to jump, and the middle and end of the half
-/// width over which an edge now swings through the corner.
-fn assert_continuous(alignment: StrokeAlignment) {
+/// end and with its start crossing. The probed positions are where the
+/// motion changes (see [`breakpoints`]): the vertex, where the outline used
+/// to jump, where the cut starts and stops turning, both ends of the run's
+/// reach, and half a width outside them, where a square cap starts and
+/// stops reaching the window.
+fn assert_continuous(alignment: StrokeAlignment, vertex: &str) {
     let star = star();
-    for v in vertices(&star) {
+    for v in vertices(&star).into_iter().filter(|v| v.name == vertex) {
+        let probes = breakpoints(&v, alignment);
         for join in [Join::Round, Join::Miter, Join::Bevel] {
             for cap in [Cap::Butt, Cap::Round, Cap::Square] {
                 let base = StrokeStyle::new(WIDTH)
                     .with_alignment(alignment)
                     .with_join(join);
                 for end in [true, false] {
-                    // An end swings after the corner, a start before it.
-                    let sign = if end { 1.0 } else { -1.0 };
-                    for e in [0.0, 0.5 * HALF, HALF] {
-                        let changed = jump(&v, sign * e, |s| dash_edge_at(s, end, &base, cap));
+                    for &e in &probes {
+                        let changed = jump(&v, e, |s| dash_edge_at(s, end, &base, cap));
                         assert!(
                             changed <= MAX_CHANGE,
-                            "{alignment:?} {join:?} join, {cap:?} cap, dash {} at {}{:+}: \
+                            "{alignment:?} {join:?} join, {cap:?} cap, dash {} at {}{e:+}: \
                              the outline jumped by {changed:.2} units²",
                             if end { "end" } else { "start" },
                             v.name,
-                            sign * e,
                         );
                     }
                 }
@@ -169,15 +283,36 @@ fn assert_continuous(alignment: StrokeAlignment) {
     }
 }
 
+// One test per alignment and corner, so that they run in parallel.
+
 #[test]
-fn centered_dash_edges_round_corners_continuously() {
-    assert_continuous(StrokeAlignment::Center);
+fn centered_dash_edges_round_a_tip_continuously() {
+    assert_continuous(StrokeAlignment::Center, "tip");
 }
 
 #[test]
-fn one_sided_dash_edges_round_corners_continuously() {
-    assert_continuous(StrokeAlignment::Inside);
-    assert_continuous(StrokeAlignment::Outside);
+fn centered_dash_edges_round_a_reflex_corner_continuously() {
+    assert_continuous(StrokeAlignment::Center, "reflex");
+}
+
+#[test]
+fn inside_dash_edges_round_a_tip_continuously() {
+    assert_continuous(StrokeAlignment::Inside, "tip");
+}
+
+#[test]
+fn inside_dash_edges_round_a_reflex_corner_continuously() {
+    assert_continuous(StrokeAlignment::Inside, "reflex");
+}
+
+#[test]
+fn outside_dash_edges_round_a_tip_continuously() {
+    assert_continuous(StrokeAlignment::Outside, "tip");
+}
+
+#[test]
+fn outside_dash_edges_round_a_reflex_corner_continuously() {
+    assert_continuous(StrokeAlignment::Outside, "reflex");
 }
 
 /// Where a one-sided band lies on the inside of the turn, a square cap on a
@@ -251,9 +386,10 @@ fn square_dots_turn_through_corners() {
     }
 }
 
-/// Outside half a width of every corner, a dash is the independent run it
-/// always was: the same elements as stroking its stretch of path solid,
-/// with the dash cap on both ends.
+/// Outside every corner's window, a dash is the independent run it always
+/// was: the same elements as stroking its stretch of path solid, with the
+/// dash cap on both ends. The window of this right angle reaches
+/// `1.5·HALF` either side of the vertex.
 #[test]
 fn dashes_clear_of_corners_are_unchanged() {
     let mut path = BezPath::new();

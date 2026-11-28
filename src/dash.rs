@@ -11,18 +11,41 @@
 //! own. Interior dash edges wear the dash cap, while the true endpoints of
 //! an open subpath keep the style's start and end caps. Closed contours use
 //! kurbo's default seam-merge, so a dash spanning the seam stays one piece
-//! and animating the offset never pops. Nor does it pop at corners: a dash
-//! edge next to one swings through it (see the `expand` module docs), and
-//! [`dash_ends`] measures how far.
+//! and animating the offset never pops.
+//!
+//! Nor does a dash pop at corners. Stroked as a run of its own, as kurbo and
+//! SVG stroke dashes, a dash draws a corner's join whole as soon as it
+//! reaches past the vertex and not at all while it stops short of it, and
+//! its cap turns to the new direction at once. Here a dash is a window onto
+//! the solid stroke instead. Each corner has a window along the path (see
+//! [`SourceSegs::new`]). A dash edge in one is a straight cut across the
+//! band, from its inner edge to its outer edge. The cut stays square to the
+//! path until its inner end reaches the corner's pivot, where the band's
+//! inner edges meet. It then turns about the pivot, eased, until it is
+//! square to the path after the corner, its outer end going round the join,
+//! and moves on. So the dash is always exactly a stretch of the solid
+//! stroke, and nothing about it jumps. Where the band's inner edge is the
+//! path itself, the pivot is the vertex: the cut's end on the path waits
+//! there while the cut turns, and then catches up. [`plan_run`] rebuilds such a dash's run from
+//! the source to cover the corner's window. [`Band::run_dash`] cuts it back
+//! to the edge. Dashes with both edges outside every window are expanded
+//! as they are.
+//!
+//! Caps go with it. A square cap is the band's own extension, so a square
+//! edge near a corner pivots from half a width past the edge, butt. A round
+//! cap is the usual half circle, turned with the cut and set where the
+//! band's middle crosses it. The same holds for one-sided bands, whose edge
+//! on the path stays on the path.
 
 use alloc::vec::Vec;
 
 use kurbo::{
-    BezPath, Cap, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, Point, Shape as _, Vec2,
+    BezPath, Cap, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest as _, PathEl,
+    PathSeg, Point, Shape as _, Vec2,
 };
 
 use crate::clip::{ClipSource, ClipWork};
-use crate::expand::{Band, BandParams, DashEnds};
+use crate::expand::{Band, BandParams, Pivot};
 use crate::math;
 use crate::style::DashStyle;
 
@@ -42,6 +65,10 @@ pub(crate) struct DashClip<'a> {
 #[derive(Default, Debug)]
 pub(crate) struct DashWork {
     group: Vec<PathEl>,
+    /// The run a dash going round a corner expands, rebuilt from the
+    /// source to cover the corner's window, with its working storage.
+    run: Vec<PathEl>,
+    plan: Plan,
     band: BezPath,
     clip: ClipWork,
 }
@@ -144,6 +171,8 @@ pub(crate) fn expand_dashed_subpath(
 ) {
     let DashWork {
         group,
+        run,
+        plan,
         band: band_buf,
         clip: clip_work,
     } = work;
@@ -246,9 +275,15 @@ pub(crate) fn expand_dashed_subpath(
         (Some(pt), Some(end)) => (pt - end).hypot() <= noise,
         _ => false,
     };
-    // The source segments, looked up when a dash edge lands near a corner.
+    // The source segments and their corners' windows, set up when the
+    // first dash needs them. A centered band with round joins and round dash
+    // caps needs none: the cap and the join together always cover the disc
+    // about the vertex, so its dashes go round corners continuously and
+    // without gaps as they are.
     let mut source: Option<SourceSegs> = None;
-    let half = 0.5 * params.width();
+    let pivots_needed = !(params.d_left == params.d_right
+        && params.join == kurbo::Join::Round
+        && dash.cap == Cap::Round);
 
     // Stream the dashed elements, grouping per dash; each dash starts with
     // a MoveTo. kurbo may emit the zero-length dash last, out of its
@@ -264,8 +299,11 @@ pub(crate) fn expand_dashed_subpath(
             group.clear();
             return;
         }
-        let mut p = params;
         let ring = matches!(group.last(), Some(PathEl::ClosePath));
+        if !ring {
+            trim_ends(group, noise);
+        }
+        let mut p = params;
         if ring {
             // Gap-free closed contour: expand as a ring, no caps involved.
         } else if closed {
@@ -288,16 +326,36 @@ pub(crate) fn expand_dashed_subpath(
                 dash.cap
             };
         }
-        let ends = if ring {
-            DashEnds::CLEAR
+        // A dash edge in a corner's window pivots through the corner: the
+        // dash expands as a run over the whole window, cut back to the edge
+        // (see the module docs).
+        let mut pivots = [None, None];
+        let els: &[PathEl] = if ring || !pivots_needed {
+            group
         } else {
-            dash_ends(group, half, noise, closed, subpath, &mut source)
+            let src = source.get_or_insert_with(|| SourceSegs::new(subpath, closed, &p, noise));
+            let caps = [p.start_cap, p.end_cap];
+            match plan_run(group, src, noise, caps, 0.5 * p.width(), run, plan) {
+                Some(found) => {
+                    // A square cap on a pivoting edge is the run's own
+                    // extension past the edge (see `plan_run`).
+                    if found[0].is_some() && p.start_cap == Cap::Square {
+                        p.start_cap = Cap::Butt;
+                    }
+                    if found[1].is_some() && p.end_cap == Cap::Square {
+                        p.end_cap = Cap::Butt;
+                    }
+                    pivots = found;
+                    run
+                }
+                None => group,
+            }
         };
         let expand = |band: &mut Band<'_>| {
             if ring {
-                band.run(group.iter().copied());
+                band.run(els.iter().copied());
             } else {
-                band.run_dash(group, ends);
+                band.run_dash(els, pivots);
             }
         };
         match clip {
@@ -366,99 +424,258 @@ pub(crate) fn expand_dashed_subpath(
     }
 }
 
-/// How far a dash's edges have swung through the corners next to them, for
-/// [`Band::run_dash`].
+/// Drop a first or last piece of `group` that covers no more than `noise`.
 ///
-/// An edge that has just rounded a corner swings through it over the first
-/// `half` of the dash past the vertex: half the stroke width. When the
-/// segment after the corner is shorter than that, the swing completes at
-/// its end instead, so it is always complete by the time the edge reaches
-/// the next corner, where the next swing starts. `half` is also where the
-/// band's inner join stops routing through the vertex, which needs the
-/// strip to reach that far to cover the notch of the direct route.
-///
-/// The first piece of a dash ends at a source vertex and the last one
-/// starts at one, so the source segments those pieces lie on are found by
-/// their shared end point. `wrap` says the source is a whole closed
-/// contour, whose first segment follows its last.
-fn dash_ends(
-    group: &[PathEl],
-    half: f64,
-    eps: f64,
-    wrap: bool,
-    subpath: &[PathEl],
-    source: &mut Option<SourceSegs>,
-) -> DashEnds {
-    let mut segs = crate::expand::drawn_segments(group);
-    let (Some(first), Some(second)) = (segs.next(), segs.next()) else {
-        return DashEnds::CLEAR;
-    };
-    let rest = segs.last();
-    let last = rest.unwrap_or(second);
-    let head = short_len(&first, half);
-    let tail = short_len(&last, half);
-    // A dash with a single corner and shorter than `half` has both edges
-    // swinging through it at once. It swings over its own length then, so
-    // the edge that reaches the vertex last finds the other one done: the
-    // two swings always add up to the whole turn.
-    let own = match (rest, head, tail) {
-        (None, Some(h), Some(t)) => h + t,
-        _ => f64::INFINITY,
-    };
-    let progress = |len: f64, full: f64| {
-        let reach = half.min(full).min(own);
-        if reach > 0.0 {
-            (len / reach).min(1.0)
-        } else {
-            1.0
-        }
-    };
-    let mut ends = DashEnds::CLEAR;
-    if let Some(len) = head {
-        let src = source.get_or_insert_with(|| SourceSegs::new(subpath));
-        let after = src.starting_at(second.start(), crate::expand::tangents(&second).0, eps);
-        let before = match after {
-            Some(0) if wrap => src.segs.len().checked_sub(1),
-            Some(j) => j.checked_sub(1),
-            None => None,
+/// kurbo can start or end a dash a hair off a vertex, with a sliver of the
+/// segment on the far side of it, an ulp or so long. The sliver's direction
+/// is rounding noise, and where the dash does not pivot, as with round caps
+/// on round joins, the band would cap the dash across it. Without the
+/// sliver the dash starts or ends on the vertex itself, as it does a hair
+/// further along.
+fn trim_ends(group: &mut Vec<PathEl>, noise: f64) {
+    let poly = |seg: &kurbo::PathSeg| -> f64 {
+        let pts: [Point; 4] = match *seg {
+            kurbo::PathSeg::Line(l) => [l.p0, l.p1, l.p1, l.p1],
+            kurbo::PathSeg::Quad(q) => [q.p0, q.p1, q.p2, q.p2],
+            kurbo::PathSeg::Cubic(c) => [c.p0, c.p1, c.p2, c.p3],
         };
-        if let Some(i) = before {
-            ends.trail = progress(len, math::arclen(&src.segs[i], DASH_ACCURACY));
-        }
+        pts.windows(2).map(|w| (w[1] - w[0]).hypot()).sum()
+    };
+    let (first_ix, first) = {
+        let mut segs = crate::expand::drawn_segments(group);
+        let (Some(first), Some(_)) = (segs.next(), segs.next()) else {
+            return;
+        };
+        first
+    };
+    let Some((last_ix, last)) = crate::expand::drawn_segments(group).last() else {
+        return;
+    };
+    // The end first, so the start's indices still hold. Two pieces both
+    // this short make a dash short enough to have been dropped already.
+    if poly(&last) <= noise {
+        group.truncate(last_ix);
     }
-    if let Some(len) = tail {
-        let src = source.get_or_insert_with(|| SourceSegs::new(subpath));
-        if let Some(j) = src.starting_at(last.start(), crate::expand::tangents(&last).0, eps) {
-            ends.lead = progress(len, math::arclen(&src.segs[j], DASH_ACCURACY));
-        }
+    if poly(&first) <= noise {
+        group.drain(1..=first_ix);
+        group[0] = PathEl::MoveTo(first.end());
     }
-    ends
 }
 
-/// The arc length of `seg` if it is shorter than `half`. The chord bounds it
-/// from below, which settles most pieces without measuring.
-fn short_len(seg: &kurbo::PathSeg, half: f64) -> Option<f64> {
-    if (seg.end() - seg.start()).hypot() >= half {
-        return None;
-    }
-    let len = math::arclen(seg, DASH_ACCURACY);
-    (len < half).then_some(len)
+/// A corner's window: how far either side of the vertex, along the path, a
+/// dash edge pivots through the corner. See [`Pivot`].
+#[derive(Copy, Clone, Debug)]
+struct Window {
+    /// Where the pivot is, from the vertex: the inner corner, or the vertex
+    /// itself where the band's inner edge is the path.
+    a: f64,
+    /// How far the window reaches before and after the vertex.
+    before: f64,
+    after: f64,
+    /// How long the cut's end on the path stops at the vertex, where `a`
+    /// is 0.
+    dwell: f64,
 }
 
 /// The segments of the piece being dashed, as `kurbo::dash` walks them,
-/// indexed by start point.
+/// with their corners' windows.
 struct SourceSegs {
-    segs: Vec<kurbo::PathSeg>,
+    segs: Vec<PathSeg>,
     /// Indices into `segs`, ordered by the `x` of their start points.
     by_x: Vec<usize>,
+    /// Arc lengths, measured when first needed; `NaN` until then.
+    lens: Vec<f64>,
+    /// The window of the corner where each segment starts.
+    windows: Vec<Option<Window>>,
+    /// Whether any corner has a window.
+    any: bool,
+    /// Whether the piece is a whole closed contour, whose first segment
+    /// follows its last.
+    wrap: bool,
+    /// The segment the last dash ended on. Dashes come in order along the
+    /// path, so the next one is looked for from there.
+    hint: usize,
 }
 
 impl SourceSegs {
-    fn new(subpath: &[PathEl]) -> Self {
-        let segs: Vec<kurbo::PathSeg> = kurbo::segments(non_degenerate(subpath)).collect();
-        let mut by_x: Vec<usize> = (0..segs.len()).collect();
+    /// The segments of `subpath` and their corners' windows for a band
+    /// with `params`. Corners the band treats as straight, by
+    /// `join_thresh`, and exact reversals, which turn neither way, have no
+    /// window, nor does one whose window would be shorter than `eps`.
+    ///
+    /// For a turn of `θ` with the band's inner edge `d_i` off the path, the
+    /// cut turns about the inner corner, where the inner edges meet,
+    /// `a = d_i·tan(θ/2)` along the path either side of the vertex. The run
+    /// reaches a little further, until the cut square to the path has the
+    /// band's inner strip corner at the vertex behind it. Where the inner
+    /// edge is the path itself, the cut's end on the path stops at the
+    /// vertex for `d_o·tan(θ/2)`, with `d_o` the outer edge's distance,
+    /// while the cut turns, and then catches up over twice that.
+    ///
+    /// A corner whose inner edges meet more than one and a half widths from
+    /// the vertex has no window: every dash near it would be a long sliver
+    /// fanning from there. The stop at the vertex is that long at most.
+    ///
+    /// The two windows at a segment's ends share it in proportion to what
+    /// they want, so they never overlap. Short of room, a window reaches
+    /// less far past its pivot, and one without room for the pivot itself
+    /// is dropped. A stop at the vertex gets shorter with its catching up.
+    fn new(subpath: &[PathEl], wrap: bool, params: &BandParams<'_>, eps: f64) -> Self {
+        let segs: Vec<PathSeg> = kurbo::segments(non_degenerate(subpath)).collect();
+        let n = segs.len();
+        let mut by_x: Vec<usize> = (0..n).collect();
         by_x.sort_by(|&i, &j| segs[i].start().x.total_cmp(&segs[j].start().x));
-        SourceSegs { segs, by_x }
+        let mut src = SourceSegs {
+            segs,
+            by_x,
+            lens: alloc::vec![f64::NAN; n],
+            windows: alloc::vec![None; n],
+            any: false,
+            wrap,
+            hint: 0,
+        };
+        // What each corner's window would take before and after its vertex.
+        let mut want: Vec<Option<Window>> = alloc::vec![None; n];
+        for (j, want) in want.iter_mut().enumerate() {
+            let i = match j {
+                0 if wrap && n > 1 => n - 1,
+                0 => continue,
+                _ => j - 1,
+            };
+            let t_in = crate::expand::tangents(&src.segs[i]).1;
+            let t_out = crate::expand::tangents(&src.segs[j]).0;
+            let cross = t_in.cross(t_out);
+            let dot = t_in.dot(t_out);
+            let hypot = math::hypot(cross, dot);
+            if cross == 0.0 || (dot > 0.0 && cross.abs() < hypot * params.join_thresh) {
+                continue;
+            }
+            // A positive cross turns towards the right side, so the left
+            // side is on the outside of the turn.
+            let (d_in, d_out) = if cross > 0.0 {
+                (params.d_right, params.d_left)
+            } else {
+                (params.d_left, params.d_right)
+            };
+            let tan_half = math::tan(0.5 * math::abs(math::atan2(cross, dot)));
+            // At a needle-sharp corner the inner edges meet far back from
+            // the vertex, and every dash near it would be a long sliver
+            // fanning from there. A corner whose inner edges meet more than
+            // one and a half widths from the vertex keeps the plain run.
+            // Where the inner edge is the path, the stop at the vertex is
+            // as long at most.
+            let most = 1.5 * params.width();
+            if d_in * tan_half > most {
+                continue;
+            }
+            *want = Some(if d_in > 0.0 {
+                // The run reaches past the pivot until the band's inner
+                // strip corner at the vertex, `d_in·sin θ` along the
+                // other segment, is behind the cut square to the path.
+                let a = d_in * tan_half;
+                let sin = math::abs(cross) / hypot;
+                let reach = a + (0.5 * a).max(d_in * sin - a);
+                Window {
+                    a,
+                    before: reach,
+                    after: reach,
+                    dwell: 0.0,
+                }
+            } else {
+                // The cut turns about the vertex while its end on the path
+                // stops there, and catches up over twice as long again.
+                // The run starts a little before the vertex, square, so
+                // that it holds the join.
+                let dwell = (d_out * tan_half).min(most);
+                Window {
+                    a: 0.0,
+                    before: 0.5 * dwell,
+                    after: 3.0 * dwell,
+                    dwell,
+                }
+            });
+        }
+        // How much of segment `j` the window of the corner at its start
+        // (`at_start`) or at its end may take: all it wants if both fit,
+        // else a share in proportion to what each wants.
+        let share = |src: &mut SourceSegs, j: usize, at_start: bool| -> f64 {
+            let len = src.len(j);
+            let next = if j + 1 < n {
+                Some(j + 1)
+            } else if wrap {
+                Some(0)
+            } else {
+                None
+            };
+            let after = want[j].map_or(0.0, |w| w.after);
+            let before = next.and_then(|k| want[k]).map_or(0.0, |w| w.before);
+            let (mine, other) = if at_start {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            if !(mine + other).is_finite() {
+                return if mine.is_finite() {
+                    0.0
+                } else {
+                    len - other.min(len)
+                };
+            }
+            if mine + other <= len {
+                mine
+            } else {
+                len * mine / (mine + other)
+            }
+        };
+        for (j, w) in want.iter().enumerate() {
+            let Some(w) = *w else {
+                continue;
+            };
+            let i = if j == 0 { n - 1 } else { j - 1 };
+            let room_in = share(&mut src, i, false);
+            let room_out = share(&mut src, j, true);
+            let window = if w.a > 0.0 {
+                // Short of room, the run's reach past the pivot gives way.
+                // A corner without room for the pivot itself keeps the
+                // plain run, as a needle-sharp one does.
+                let room = room_in.min(room_out);
+                let reach = w.after.min(room);
+                if reach < w.a {
+                    continue;
+                }
+                let a = w.a;
+                Window {
+                    a,
+                    before: reach,
+                    after: reach,
+                    dwell: 0.0,
+                }
+            } else {
+                let scale = (room_out / w.after).min(1.0);
+                Window {
+                    a: 0.0,
+                    before: w.before.min(room_in),
+                    after: w.after * scale,
+                    dwell: w.dwell * scale,
+                }
+            };
+            if !window.after.is_finite()
+                || window.after <= eps
+                || (window.a <= eps && window.dwell <= eps)
+            {
+                continue;
+            }
+            src.windows[j] = Some(window);
+            src.any = true;
+        }
+        src
+    }
+
+    fn len(&mut self, j: usize) -> f64 {
+        if self.lens[j].is_nan() {
+            self.lens[j] = math::arclen(&self.segs[j], DASH_ACCURACY);
+        }
+        self.lens[j]
     }
 
     /// The segment that starts within `eps` of `pt`. Where several do, as
@@ -485,6 +702,318 @@ impl SourceSegs {
         }
         best.map(|(i, _)| i)
     }
+
+    /// The segment that `piece`, a piece of a single segment, lies on, and
+    /// how far into that segment it starts. The search starts where the
+    /// last dash ended.
+    fn containing(&mut self, piece: &PathSeg, eps: f64) -> Option<(usize, f64)> {
+        let n = self.segs.len();
+        let (p, q) = (piece.start(), piece.end());
+        for k in 0..n {
+            let j = (self.hint + k) % n;
+            let seg = self.segs[j];
+            let bounds = seg.bounding_box().inflate(2.0 * eps, 2.0 * eps);
+            if !bounds.contains(p) || !bounds.contains(q) {
+                continue;
+            }
+            let at_p = seg.nearest(p, 1e-9);
+            if at_p.distance_sq > eps * eps || seg.nearest(q, 1e-9).distance_sq > eps * eps {
+                continue;
+            }
+            let along = if at_p.t <= 0.0 {
+                0.0
+            } else {
+                math::arclen(&seg.subsegment(0.0..at_p.t), DASH_ACCURACY)
+            };
+            return Some((j, along));
+        }
+        None
+    }
+
+    /// The point `along` into segment `j`, and its parameter there.
+    fn param(&mut self, j: usize, along: f64) -> f64 {
+        if along <= 0.0 {
+            0.0
+        } else if along >= self.len(j) {
+            1.0
+        } else {
+            self.segs[j].inv_arclen(along, DASH_ACCURACY)
+        }
+    }
+}
+
+/// Working storage for [`plan_run`]: the run's cut positions and where
+/// each of its drawing elements starts, as an unrolled segment index and a
+/// distance into that segment.
+#[derive(Default, Debug)]
+pub(crate) struct Plan {
+    cuts: Vec<(isize, f64)>,
+    starts: Vec<(isize, f64)>,
+}
+
+/// Where a dash edge lies in a corner's window: the unrolled index of the
+/// segment starting at the corner, the edge's distance past the vertex, and
+/// the window.
+type InWindow = (isize, f64, Window);
+
+/// Rebuild `group` into `run` if one of its edges lies in a corner's
+/// window, and return the edges' pivots. `None` leaves the dash as it is.
+///
+/// The run follows the source from the start of the start edge's window,
+/// or from the start edge, to the end of the end edge's window, or to the
+/// end edge. It is cut at both ends of each window and at `±a`, which the
+/// band needs to straighten the inner side and find its way along it.
+#[allow(clippy::too_many_arguments)]
+fn plan_run(
+    group: &[PathEl],
+    src: &mut SourceSegs,
+    eps: f64,
+    caps: [Cap; 2],
+    half: f64,
+    run: &mut Vec<PathEl>,
+    plan: &mut Plan,
+) -> Option<[Option<Pivot>; 2]> {
+    if !src.any {
+        return None;
+    }
+    let n = src.segs.len();
+    let mut pieces = crate::expand::drawn_segments(group).map(|(_, seg)| seg);
+    let first = pieces.next()?;
+    let (mut count, mut second, mut last) = (1usize, None, first);
+    for seg in pieces {
+        second.get_or_insert(seg);
+        last = seg;
+        count += 1;
+    }
+    // The segment the first piece lies on, and how far into it the dash
+    // starts. A dash with several pieces has its first one end at a vertex,
+    // where the second starts a segment of its own.
+    let (j0, start) = match second {
+        Some(next) => {
+            let j1 = src.starting_at(next.start(), crate::expand::tangents(&next).0, eps)?;
+            let j0 = match j1 {
+                0 if src.wrap => n - 1,
+                0 => return None,
+                _ => j1 - 1,
+            };
+            let len = src.len(j0);
+            (j0, len - math::arclen(&first, DASH_ACCURACY))
+        }
+        None => src.containing(&first, eps)?,
+    };
+    let k_last = count as isize - 1;
+    let seg_of = |k: isize| (j0 as isize + k).rem_euclid(n as isize) as usize;
+    src.hint = seg_of(k_last);
+    let window_at = |src: &SourceSegs, kc: isize| {
+        let j = j0 as isize + kc;
+        if !src.wrap && (j <= 0 || j >= n as isize) {
+            None
+        } else {
+            src.windows[seg_of(kc)]
+        }
+    };
+    let end = if count >= 2 {
+        math::arclen(&last, DASH_ACCURACY)
+    } else {
+        start + math::arclen(&first, DASH_ACCURACY)
+    };
+    // Arc length along the path from the start of the first piece's
+    // segment, to `along` into unrolled segment `k`.
+    let abs_at = |src: &mut SourceSegs, k: isize, along: f64| -> f64 {
+        let mut s = along;
+        for i in 0..k {
+            s += src.len(seg_of(i));
+        }
+        for i in k..0 {
+            s -= src.len(seg_of(i));
+        }
+        s
+    };
+    // The unrolled segment and distance into it at arc length `s`, looked
+    // for from segment `k`; `None` off either end of an open piece.
+    let locate = |src: &mut SourceSegs, mut k: isize, s: f64| -> Option<(isize, f64)> {
+        let mut along = s - abs_at(src, k, 0.0);
+        loop {
+            let j = j0 as isize + k;
+            if !src.wrap && (j < 0 || j >= n as isize) {
+                return None;
+            }
+            let len = src.len(seg_of(k));
+            if along < 0.0 {
+                k -= 1;
+                if !src.wrap && j0 as isize + k < 0 {
+                    return None;
+                }
+                along += src.len(seg_of(k));
+            } else if along > len {
+                along -= len;
+                k += 1;
+            } else {
+                return Some((k, along));
+            }
+        }
+    };
+    // The window, if any, that the stretch from `lo` to `hi` meets, among
+    // the corners from the start of segment `k_lo` to the end of segment
+    // `k_hi`. Where two windows meet it, the one holding `at` wins.
+    let meets = |src: &mut SourceSegs, lo: f64, hi: f64, at: f64, k_lo: isize, k_hi: isize| {
+        let mut found = None;
+        for kc in k_lo..=k_hi + 1 {
+            let Some(w) = window_at(src, kc) else {
+                continue;
+            };
+            let v = abs_at(src, kc, 0.0);
+            if v - w.before <= hi && lo <= v + w.after {
+                if v - w.before <= at && at <= v + w.after {
+                    return Some((kc, v, w));
+                }
+                found.get_or_insert((kc, v, w));
+            }
+        }
+        found
+    };
+    // An edge pivots when what it covers meets a corner's window: the edge
+    // itself, and for a square cap the half width the cap reaches past it.
+    // A square cap is the band's own extension, so its edge pivots from
+    // there, butt: on a straight segment that is the usual square cap
+    // exactly. A round cap sits on the edge's own cut (see
+    // `Band::run_dash`). Where the reach would run off the end of an open
+    // piece, the edge keeps its usual cap. The run covers the window and
+    // all the edge covers.
+    let reach = |cap: Cap| if cap == Cap::Square { half } else { 0.0 };
+    let (s0, s1) = (start, abs_at(src, k_last, end));
+    let (r0, r1) = (reach(caps[0]), reach(caps[1]));
+    let start_in = locate(src, 0, s0 - r0)
+        .and_then(|(k_lo, _)| meets(src, s0 - r0, s0, s0 - r0, k_lo, 0))
+        .map(|(kc, v, w)| ((kc, s0 - r0 - v, w), (s0 - r0).min(v - w.before)));
+    let end_in = locate(src, k_last, s1 + r1)
+        .and_then(|(k_hi, _)| meets(src, s1, s1 + r1, s1 + r1, k_last, k_hi))
+        .map(|(kc, v, w)| ((kc, s1 + r1 - v, w), (s1 + r1).max(v + w.after)));
+    if start_in.is_none() && end_in.is_none() {
+        return None;
+    }
+
+    // Cut positions, as an unrolled segment index and a distance into it.
+    // A position at either end of a segment is the vertex at its start.
+    let norm = |src: &mut SourceSegs, k: isize, along: f64| -> (isize, f64) {
+        let len = src.len(seg_of(k));
+        if along >= len - eps {
+            (k + 1, 0.0)
+        } else if along <= eps {
+            (k, 0.0)
+        } else {
+            (k, along)
+        }
+    };
+    let window_cuts = |src: &mut SourceSegs, (kc, _, w): InWindow| -> [(isize, f64); 4] {
+        let len = src.len(seg_of(kc - 1));
+        [
+            norm(src, kc - 1, len - w.before),
+            norm(src, kc - 1, len - w.a),
+            norm(src, kc, w.a),
+            norm(src, kc, w.after),
+        ]
+    };
+    let start_cuts = start_in.map(|(w, _)| window_cuts(src, w));
+    let end_cuts = end_in.map(|(w, _)| window_cuts(src, w));
+    let from = locate(src, 0, start_in.map_or(s0, |(_, at)| at))?;
+    let from = norm(src, from.0, from.1);
+    let to = locate(src, k_last, end_in.map_or(s1, |(_, at)| at))?;
+    let to = norm(src, to.0, to.1);
+    let (start_in, end_in) = (start_in.map(|(w, _)| w), end_in.map(|(w, _)| w));
+    let Plan { cuts, starts } = plan;
+    cuts.clear();
+    cuts.extend(
+        start_cuts
+            .into_iter()
+            .chain(end_cuts)
+            .flatten()
+            .filter(|c| c.1 > 0.0),
+    );
+    cuts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+
+    // The run, and where each of its drawing elements starts.
+    run.clear();
+    starts.clear();
+    let j_from = seg_of(from.0);
+    let t_from = src.param(j_from, from.1);
+    run.push(PathEl::MoveTo(src.segs[j_from].eval(t_from)));
+    for k in from.0..=to.0 {
+        let j = seg_of(k);
+        let len = src.len(j);
+        let lo = if k == from.0 { from.1 } else { 0.0 };
+        let hi = if k == to.0 { to.1 } else { len };
+        let mut at = lo;
+        let inner = cuts
+            .iter()
+            .filter(|c| c.0 == k && c.1 > lo + eps && c.1 < hi - eps);
+        for next in inner.map(|c| c.1).chain([hi]) {
+            if next - at > eps {
+                let (t0, t1) = (src.param(j, at), src.param(j, next));
+                run.push(crate::expand::seg_el(&src.segs[j].subsegment(t0..t1)));
+                starts.push((k, at));
+                at = next;
+            }
+        }
+    }
+    let mark = |pos: (isize, f64)| -> Option<usize> {
+        if pos.0 == to.0 && (pos.1 - to.1).abs() <= eps {
+            return Some(usize::MAX);
+        }
+        starts
+            .iter()
+            .position(|s| s.0 == pos.0 && (s.1 - pos.1).abs() <= eps)
+    };
+    let mut pivot =
+        |inw: Option<InWindow>, cuts: Option<[(isize, f64); 4]>| -> Option<Option<Pivot>> {
+            let (Some((kc, x, w)), Some(cuts)) = (inw, cuts) else {
+                return Some(None);
+            };
+            let marks = [
+                mark(cuts[0])?,
+                mark(cuts[1])?,
+                mark(cuts[2])?,
+                mark(cuts[3])?,
+            ];
+            let (i, j) = (seg_of(kc - 1), seg_of(kc));
+            let t_in = crate::expand::tangents(&src.segs[i]).1;
+            let t_out = crate::expand::tangents(&src.segs[j]).0;
+            let len = src.len(i);
+            let t_ws = src.param(i, len - w.before);
+            let t_we = src.param(j, w.after);
+            let t_start = seg_tangent(&src.segs[i], t_ws);
+            let t_end = seg_tangent(&src.segs[j], t_we);
+            let angle = |a: Vec2, b: Vec2| math::atan2(a.cross(b), a.dot(b));
+            // The run's drawing element `k` is `run[k + 1]`, from where
+            // `run[k]` ends.
+            let mut path = [None; 4];
+            let pieces = (marks[0]..marks[3].min(run.len() - 1)).map(|k| {
+                let from = run[k].end_point().unwrap_or(Point::ORIGIN);
+                crate::expand::seg_from(from, run[k + 1])
+            });
+            for (slot, seg) in path.iter_mut().zip(pieces) {
+                *slot = seg;
+            }
+            Some(Some(Pivot {
+                marks,
+                x,
+                a: w.a,
+                before: w.before,
+                after: w.after,
+                dwell: w.dwell,
+                inner_left: t_in.cross(t_out) < 0.0,
+                t_start,
+                turns: [
+                    angle(t_start, t_in),
+                    angle(t_in, t_out),
+                    angle(t_out, t_end),
+                ],
+                path,
+            }))
+        };
+    let start_pivot = pivot(start_in, start_cuts)?;
+    let end_pivot = pivot(end_in, end_cuts)?;
+    Some([start_pivot, end_pivot])
 }
 
 /// The dashes of `els` as separate element runs, each led by its `MoveTo`.
