@@ -3,6 +3,10 @@
 
 //! Float functions sourced from `std` or `libm`, depending on features.
 //!
+//! With the `libm` feature every one of them comes from `libm`, even beside
+//! `std`, so the same inputs give the same bits on every target: `std`'s
+//! transcendental functions are the platform's and differ in the last place.
+//!
 //! kurbo solves the same problem with its sealed `common::FloatFuncs`
 //! trait, but that trait only exists when kurbo itself is built without
 //! `std`, and feature unification by an unrelated dependency could flip
@@ -11,23 +15,59 @@
 
 #[inline]
 pub(crate) fn sin(x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         x.sin()
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::sin(x)
     }
 }
 
 #[inline]
+pub(crate) fn cos(x: f64) -> f64 {
+    #[cfg(all(feature = "std", not(feature = "libm")))]
+    {
+        x.cos()
+    }
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
+    {
+        libm::cos(x)
+    }
+}
+
+#[inline]
+pub(crate) fn tan(x: f64) -> f64 {
+    #[cfg(all(feature = "std", not(feature = "libm")))]
+    {
+        x.tan()
+    }
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
+    {
+        libm::tan(x)
+    }
+}
+
+#[inline]
+pub(crate) fn powf(x: f64, y: f64) -> f64 {
+    #[cfg(all(feature = "std", not(feature = "libm")))]
+    {
+        x.powf(y)
+    }
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
+    {
+        libm::pow(x, y)
+    }
+}
+
+#[inline]
 pub(crate) fn asin(x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         x.asin()
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::asin(x)
     }
@@ -35,11 +75,11 @@ pub(crate) fn asin(x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn atan2(y: f64, x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         y.atan2(x)
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::atan2(y, x)
     }
@@ -47,11 +87,11 @@ pub(crate) fn atan2(y: f64, x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn sqrt(x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         x.sqrt()
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::sqrt(x)
     }
@@ -59,11 +99,11 @@ pub(crate) fn sqrt(x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn abs(x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         x.abs()
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::fabs(x)
     }
@@ -71,11 +111,11 @@ pub(crate) fn abs(x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn ceil(x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         x.ceil()
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::ceil(x)
     }
@@ -83,11 +123,11 @@ pub(crate) fn ceil(x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn floor(x: f64) -> f64 {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(feature = "libm")))]
     {
         x.floor()
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
     {
         libm::floor(x)
     }

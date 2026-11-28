@@ -11,7 +11,9 @@
 //! own. Interior dash edges wear the dash cap, while the true endpoints of
 //! an open subpath keep the style's start and end caps. Closed contours use
 //! kurbo's default seam-merge, so a dash spanning the seam stays one piece
-//! and animating the offset never pops.
+//! and animating the offset never pops. Nor does it pop at corners: a dash
+//! edge next to one swings through it (see the `expand` module docs), and
+//! [`dash_ends`] measures how far.
 
 use alloc::vec::Vec;
 
@@ -20,7 +22,7 @@ use kurbo::{
 };
 
 use crate::clip::{ClipSource, ClipWork};
-use crate::expand::{Band, BandParams};
+use crate::expand::{Band, BandParams, DashEnds};
 use crate::math;
 use crate::style::DashStyle;
 
@@ -187,9 +189,13 @@ pub(crate) fn expand_dashed_subpath(
         // an open path draws one.
         let dots = |buf: &mut BezPath| {
             let before_shares_end = closed || after.is_some() || phase.shares_end;
+            // Only an unsplit closed contour turns from its last segment
+            // into its first.
+            let wrap = closed && after.is_none();
             synthesize_dots(
                 before,
                 before_shares_end,
+                wrap,
                 dash,
                 &params,
                 offset,
@@ -200,6 +206,7 @@ pub(crate) fn expand_dashed_subpath(
                 synthesize_dots(
                     els,
                     phase.shares_end,
+                    false,
                     dash,
                     &params,
                     dash.offset,
@@ -239,6 +246,9 @@ pub(crate) fn expand_dashed_subpath(
         (Some(pt), Some(end)) => (pt - end).hypot() <= noise,
         _ => false,
     };
+    // The source segments, looked up when a dash edge lands near a corner.
+    let mut source: Option<SourceSegs> = None;
+    let half = 0.5 * params.width();
 
     // Stream the dashed elements, grouping per dash; each dash starts with
     // a MoveTo. kurbo may emit the zero-length dash last, out of its
@@ -255,7 +265,8 @@ pub(crate) fn expand_dashed_subpath(
             return;
         }
         let mut p = params;
-        if matches!(group.last(), Some(PathEl::ClosePath)) {
+        let ring = matches!(group.last(), Some(PathEl::ClosePath));
+        if ring {
             // Gap-free closed contour: expand as a ring, no caps involved.
         } else if closed {
             p.start_cap = dash.cap;
@@ -277,15 +288,24 @@ pub(crate) fn expand_dashed_subpath(
                 dash.cap
             };
         }
+        let ends = if ring {
+            DashEnds::CLEAR
+        } else {
+            dash_ends(group, half, noise, closed, subpath, &mut source)
+        };
+        let expand = |band: &mut Band<'_>| {
+            if ring {
+                band.run(group.iter().copied());
+            } else {
+                band.run_dash(group, ends);
+            }
+        };
         match clip {
             // Expand into a scratch buffer so the mask sees one dash at a
             // time, then intersect it with the fill, or subtract it.
             Some(c) => {
                 band_buf.truncate(0);
-                {
-                    let mut band = Band::new(p, left, right, scratch, band_buf);
-                    band.run(group.iter().copied());
-                }
+                expand(&mut Band::new(p, left, right, scratch, band_buf));
                 crate::clip::clip_band(
                     band_buf,
                     c.source,
@@ -296,10 +316,7 @@ pub(crate) fn expand_dashed_subpath(
                 );
                 band_buf.truncate(0);
             }
-            None => {
-                let mut band = Band::new(p, left, right, scratch, out);
-                band.run(group.iter().copied());
-            }
+            None => expand(&mut Band::new(p, left, right, scratch, out)),
         }
         group.clear();
     };
@@ -346,6 +363,127 @@ pub(crate) fn expand_dashed_subpath(
     }
     for mut g in before_dashes.into_iter().chain(after_dashes) {
         flush(&mut g);
+    }
+}
+
+/// How far a dash's edges have swung through the corners next to them, for
+/// [`Band::run_dash`].
+///
+/// An edge that has just rounded a corner swings through it over the first
+/// `half` of the dash past the vertex: half the stroke width. When the
+/// segment after the corner is shorter than that, the swing completes at
+/// its end instead, so it is always complete by the time the edge reaches
+/// the next corner, where the next swing starts. `half` is also where the
+/// band's inner join stops routing through the vertex, which needs the
+/// strip to reach that far to cover the notch of the direct route.
+///
+/// The first piece of a dash ends at a source vertex and the last one
+/// starts at one, so the source segments those pieces lie on are found by
+/// their shared end point. `wrap` says the source is a whole closed
+/// contour, whose first segment follows its last.
+fn dash_ends(
+    group: &[PathEl],
+    half: f64,
+    eps: f64,
+    wrap: bool,
+    subpath: &[PathEl],
+    source: &mut Option<SourceSegs>,
+) -> DashEnds {
+    let mut segs = crate::expand::drawn_segments(group);
+    let (Some(first), Some(second)) = (segs.next(), segs.next()) else {
+        return DashEnds::CLEAR;
+    };
+    let rest = segs.last();
+    let last = rest.unwrap_or(second);
+    let head = short_len(&first, half);
+    let tail = short_len(&last, half);
+    // A dash with a single corner and shorter than `half` has both edges
+    // swinging through it at once. It swings over its own length then, so
+    // the edge that reaches the vertex last finds the other one done: the
+    // two swings always add up to the whole turn.
+    let own = match (rest, head, tail) {
+        (None, Some(h), Some(t)) => h + t,
+        _ => f64::INFINITY,
+    };
+    let progress = |len: f64, full: f64| {
+        let reach = half.min(full).min(own);
+        if reach > 0.0 {
+            (len / reach).min(1.0)
+        } else {
+            1.0
+        }
+    };
+    let mut ends = DashEnds::CLEAR;
+    if let Some(len) = head {
+        let src = source.get_or_insert_with(|| SourceSegs::new(subpath));
+        let after = src.starting_at(second.start(), crate::expand::tangents(&second).0, eps);
+        let before = match after {
+            Some(0) if wrap => src.segs.len().checked_sub(1),
+            Some(j) => j.checked_sub(1),
+            None => None,
+        };
+        if let Some(i) = before {
+            ends.trail = progress(len, math::arclen(&src.segs[i], DASH_ACCURACY));
+        }
+    }
+    if let Some(len) = tail {
+        let src = source.get_or_insert_with(|| SourceSegs::new(subpath));
+        if let Some(j) = src.starting_at(last.start(), crate::expand::tangents(&last).0, eps) {
+            ends.lead = progress(len, math::arclen(&src.segs[j], DASH_ACCURACY));
+        }
+    }
+    ends
+}
+
+/// The arc length of `seg` if it is shorter than `half`. The chord bounds it
+/// from below, which settles most pieces without measuring.
+fn short_len(seg: &kurbo::PathSeg, half: f64) -> Option<f64> {
+    if (seg.end() - seg.start()).hypot() >= half {
+        return None;
+    }
+    let len = math::arclen(seg, DASH_ACCURACY);
+    (len < half).then_some(len)
+}
+
+/// The segments of the piece being dashed, as `kurbo::dash` walks them,
+/// indexed by start point.
+struct SourceSegs {
+    segs: Vec<kurbo::PathSeg>,
+    /// Indices into `segs`, ordered by the `x` of their start points.
+    by_x: Vec<usize>,
+}
+
+impl SourceSegs {
+    fn new(subpath: &[PathEl]) -> Self {
+        let segs: Vec<kurbo::PathSeg> = kurbo::segments(non_degenerate(subpath)).collect();
+        let mut by_x: Vec<usize> = (0..segs.len()).collect();
+        by_x.sort_by(|&i, &j| segs[i].start().x.total_cmp(&segs[j].start().x));
+        SourceSegs { segs, by_x }
+    }
+
+    /// The segment that starts within `eps` of `pt`. Where several do, as
+    /// at a point the path passes twice, the one heading along `tan`.
+    fn starting_at(&self, pt: Point, tan: Vec2, eps: f64) -> Option<usize> {
+        let from = self
+            .by_x
+            .partition_point(|&i| self.segs[i].start().x < pt.x - eps);
+        let mut best: Option<(usize, f64)> = None;
+        for &i in &self.by_x[from..] {
+            let seg = &self.segs[i];
+            let start = seg.start();
+            if start.x > pt.x + eps {
+                break;
+            }
+            if (start - pt).hypot() > eps {
+                continue;
+            }
+            let t = crate::expand::tangents(seg).0;
+            let along = t.dot(tan) / (t.hypot() * tan.hypot()).max(f64::MIN_POSITIVE);
+            if best.is_none_or(|(_, b)| along > b) {
+                best = Some((i, along));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 }
 
@@ -465,9 +603,11 @@ fn group_len(group: &[PathEl]) -> f64 {
 /// rightly skips it. Positions are recomputed here by pattern arithmetic
 /// and then located on the source segments, which also yields the tangent
 /// needed to offset the band midpoint and orient square dots.
+#[allow(clippy::too_many_arguments)]
 fn synthesize_dots(
     subpath: &[PathEl],
     shares_end: bool,
+    wrap: bool,
     dash: &SanitizedDash<'_>,
     params: &BandParams<'_>,
     effective_offset: f64,
@@ -515,16 +655,19 @@ fn synthesize_dots(
         return;
     }
 
-    // Locate each position on the source segments.
+    // Locate each position on the source segments. A square dot near a
+    // corner turns with the path; a round one has no direction to turn.
     let half = 0.5 * params.width();
     let mid_shift = 0.5 * (params.d_right - params.d_left);
+    let segs: Vec<(kurbo::PathSeg, f64)> = kurbo::segments(non_degenerate(subpath))
+        .map(|seg| (seg, math::arclen(&seg, DASH_ACCURACY)))
+        .collect();
     let mut pos_ix = 0;
     let mut acc = 0.0;
-    for seg in kurbo::segments(non_degenerate(subpath)) {
+    for (k, &(seg, len)) in segs.iter().enumerate() {
         if pos_ix >= positions.len() {
             break;
         }
-        let len = math::arclen(&seg, DASH_ACCURACY);
         while pos_ix < positions.len() {
             let s = positions[pos_ix];
             if s > acc + len && !(s >= total && acc + len >= total) {
@@ -533,12 +676,71 @@ fn synthesize_dots(
             let local = (s - acc).clamp(0.0, len);
             let t = seg.inv_arclen(local, DASH_ACCURACY);
             let pt = seg.eval(t);
-            let tan = seg_tangent(&seg, t);
+            let mut tan = seg_tangent(&seg, t);
+            if dash.cap == Cap::Square {
+                if let Some(turned) = dot_turn(&segs, k, local, half, wrap, params.join_thresh) {
+                    tan = turned;
+                }
+            }
             emit_dot(out, pt, tan, half, mid_shift, dash.cap, params.tolerance);
             pos_ix += 1;
         }
         acc += len;
     }
+}
+
+/// The direction of a square dot `local` into segment `k` of `segs`, when
+/// it is close enough to a corner to turn with the path.
+///
+/// A square dot crossing a corner would otherwise turn from the incoming
+/// direction to the outgoing one at once. Within `g` of the vertex on either
+/// side it swings between the two at a steady rate instead: half-way at the
+/// vertex, all the way at `g`. `g` is half of `half`, a quarter of the
+/// width, or less where a segment beside the corner is shorter than twice
+/// that, so the swings at the two ends of a segment never meet. Corners the
+/// band expansion treats as straight do not turn the dot.
+fn dot_turn(
+    segs: &[(kurbo::PathSeg, f64)],
+    k: usize,
+    local: f64,
+    half: f64,
+    wrap: bool,
+    join_thresh: f64,
+) -> Option<Vec2> {
+    let n = segs.len();
+    let len = segs[k].1;
+    // The corner nearer the dot, and the dot's signed distance past it.
+    let (i, j, past) = if local < len - local {
+        let i = match k {
+            0 if wrap => n - 1,
+            0 => return None,
+            _ => k - 1,
+        };
+        (i, k, local)
+    } else {
+        let j = if k + 1 < n {
+            k + 1
+        } else if wrap {
+            0
+        } else {
+            return None;
+        };
+        (k, j, local - len)
+    };
+    let g = 0.5 * half.min(segs[i].1).min(segs[j].1);
+    if past.abs() >= g {
+        return None;
+    }
+    let t_in = crate::expand::tangents(&segs[i].0).1;
+    let t_out = crate::expand::tangents(&segs[j].0).0;
+    let cross = t_in.cross(t_out);
+    let dot = t_in.dot(t_out);
+    if dot > 0.0 && cross.abs() < math::hypot(cross, dot) * join_thresh {
+        return None;
+    }
+    let swing = 0.5 + 0.5 * past / g;
+    let unit = t_in * (1.0 / math::hypot(t_in.x, t_in.y));
+    Some(crate::expand::rotate(unit, math::atan2(cross, dot) * swing))
 }
 
 /// Tangent of a segment at parameter `t`, with degenerate fallbacks.

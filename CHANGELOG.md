@@ -2,6 +2,54 @@
 
 This changelog follows <https://keepachangelog.com/en/>.
 
+## 0.2.1 (2026-11-28)
+
+### Fixed
+
+- Dashed strokes no longer flash at corners while the dash offset moves.
+  Each dash was stroked as a run of its own, the way kurbo strokes dashes:
+  a corner's join appeared whole as soon as a dash reached past the vertex
+  and vanished as soon as it stopped short, and the dash cap turned to the
+  new direction at once. On a star stroked 8 wide with round joins and
+  butt dash caps, moving a dash end 0.05 past a tip added 15 units² at
+  once, where the move itself sweeps 0.4. Miter joins jumped by up to 46,
+  one-sided strokes by up to 150, and a square dot turned 141° in one
+  step. Now a dash edge swings about the vertex over the first half width
+  past a corner, or to the end of the next segment if that is shorter. The
+  join is drawn as far as the edge has swung, a round or square dash cap
+  swings with it, and a square cap at the dash's end grows in. Square dots
+  turn with the path over a quarter width either side of a vertex. A dash
+  whose edges are more than half a width from every corner is unchanged,
+  and so are solid strokes.
+- A dash with a piece shorter than half the width next to a bevel or round
+  join no longer cuts a notch into the piece on the other side. The inner
+  side of the join ran straight between the two strips, and the short one
+  could not cover the triangle that left out; it now routes through the
+  vertex, as miters already did.
+- One-sided dashes with square caps no longer flicker near corners. Where
+  the band lies on the inside of the turn, a square cap on a dash that
+  ends just short of the vertex runs along the source edge to it and on
+  past it. The fill mask could not tell which side the shared stretch
+  belonged to, and dropped most of the dash or kept it depending on
+  rounding. An inside dash at a star tip measured 70.7, 5.7, 70.0 and
+  4.9 units² at offsets 0.25 apart. The mask now cuts band edges at the
+  source vertices lying on them, so the shared stretch is boundary like
+  any other.
+
+### Changed
+
+- With the `libm` feature, every float function kurbo-se computes with
+  itself now comes from `libm`, even when `std` is enabled as well. Before,
+  `std` won wherever both were on, and `std`'s sine, cosine and arctangent
+  are the platform's, which can differ in the last bit from one target to
+  the next. Round joins and round caps were drawn through kurbo's `Arc`,
+  which uses kurbo's float functions, so they now go through a port of
+  the same arc code. On `std` alone the port draws kurbo's arc to the bit,
+  so `std`-only builds are unaffected. Builds with both features can
+  differ from 0.2.0 in the last bits. kurbo's own computations, such as
+  its curve offsetting and the circles behind round dots, still use
+  whichever functions kurbo itself was built with.
+
 ## 0.2.0 (2026-10-22)
 
 ### Fixed

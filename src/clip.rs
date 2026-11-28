@@ -181,12 +181,13 @@ fn clip_loop(
     // Test the midpoint first: it rejects the offset edge and the caps in
     // one query, so only a genuine boundary run pays for the endpoint
     // tests.
-    on_bnd.clear();
-    on_bnd.extend(lsegs.iter().map(|s| {
+    let on_boundary = |s: &PathSeg| {
         src.near_boundary(s.eval(0.5))
             && src.near_boundary(s.eval(0.0))
             && src.near_boundary(s.eval(1.0))
-    }));
+    };
+    on_bnd.clear();
+    on_bnd.extend(lsegs.iter().map(on_boundary));
     let on_bnd: &[bool] = on_bnd;
     // The band is wound clockwise, so its interior lies to the right of
     // travel (Y-down). Probe just inside it, far enough out to clear the
@@ -233,6 +234,31 @@ fn clip_loop(
     let cand: Vec<usize> = (0..src.segs.len())
         .filter(|&i| overlaps(src.bboxes[i], lbb, accuracy))
         .collect();
+
+    // A band edge can lie on the fill boundary for part of its length and
+    // then leave it: a square cap on a one-sided dash that ends just short
+    // of a corner runs along the source edge to the vertex, and on past it.
+    // Judged whole, such an edge is not boundary, so it is intersected. On
+    // the stretch it shares with the fill boundary, though, neither its own
+    // pieces nor the boundary's have a side to be judged by. Which of them
+    // survived came down to rounding, and the clipped dash came and went as
+    // the offset moved. Cut at the source vertices lying on it, the edge
+    // falls into pieces wholly on the boundary or wholly off it, and the
+    // ones on it are shared edge like any other.
+    let mut split_segs: Vec<PathSeg> = Vec::new();
+    let (split_bnd, split_ok): (Vec<bool>, Vec<bool>);
+    let (lsegs, on_bnd, on_bnd_ok): (&[PathSeg], &[bool], &[bool]) =
+        if split_at_vertices(lsegs, src, &cand, &mut split_segs) {
+            split_bnd = split_segs.iter().map(on_boundary).collect();
+            split_ok = split_segs
+                .iter()
+                .zip(&split_bnd)
+                .map(|(s, b)| !*b || interior_masked(s))
+                .collect();
+            (&split_segs, &split_bnd, &split_ok)
+        } else {
+            (lsegs, on_bnd, on_bnd_ok)
+        };
 
     let mut lcuts: Vec<Vec<f64>> = alloc::vec![Vec::new(); lsegs.len()];
     let mut scuts: Vec<Vec<f64>> = alloc::vec![Vec::new(); cand.len()];
@@ -351,6 +377,44 @@ fn clip_loop(
     }
 
     stitch(&pieces, (accuracy * 16.0).max(1e-9), out);
+}
+
+/// Append `lsegs` to `out`, each cut at the vertices of the candidate fill
+/// segments `cand` that lie on it, within the fill boundary's radius.
+/// Returns whether any segment was cut; `out` is then the band to use.
+fn split_at_vertices(
+    lsegs: &[PathSeg],
+    src: &ClipSource,
+    cand: &[usize],
+    out: &mut Vec<PathSeg>,
+) -> bool {
+    let eps = src.eps;
+    let mut cut_any = false;
+    let mut cuts: Vec<f64> = Vec::new();
+    for ls in lsegs {
+        let reach = control_box(ls).inflate(eps, eps);
+        cuts.clear();
+        for &si in cand {
+            let seg = &src.segs[si];
+            for v in [seg.start(), seg.end()] {
+                if !reach.contains(v) {
+                    continue;
+                }
+                let near = ls.nearest(v, 1e-9);
+                if near.distance_sq <= eps * eps {
+                    cuts.push(near.t);
+                }
+            }
+        }
+        split::clean_cuts(&mut cuts);
+        if cuts.is_empty() {
+            out.push(*ls);
+        } else {
+            cut_any = true;
+            split::subdivide_into(ls, &cuts, out);
+        }
+    }
+    cut_any
 }
 
 /// Whether band segment `s` strays by more than `accuracy` to the side of

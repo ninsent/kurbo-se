@@ -76,6 +76,11 @@ pub struct DashStyle {
     /// cap. Zero-length dashes render as dots: a circle for `Round`, an
     /// oriented square for `Square`. `Butt` renders nothing for them.
     ///
+    /// Where a dash edge has just rounded a corner, within half the width
+    /// past it, the cap swings about the vertex with the edge, so it turns
+    /// continuously as the offset moves. Square dots turn with the path
+    /// through a corner too.
+    ///
     /// Known limitation: a pattern whose single dash swallows an entire
     /// closed contour (dash length ≥ perimeter, zero gap) expands as an
     /// unmasked ring. At widths beyond the local thickness it can cross the
