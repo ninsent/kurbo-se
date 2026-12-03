@@ -33,7 +33,29 @@
 //! first goes straight across the inner corner, where the two inner edges
 //! meet. The cut's inner end then lands on that edge, and its outer end
 //! where the turned cut meets the outer edge, join included. A round or
-//! square cap on such an edge is the usual one, turned with the cut.
+//! square cap on such an edge is the usual one, as wide as the band,
+//! turned with the cut and set where the band's middle crosses it. The
+//! rest of a slanted cut is butt. A round cap stretched over the whole of
+//! it would bulge out of the stroke.
+//!
+//! A centered band with round dash caps turns no cut. Its dash keeps the
+//! round ends it has along a straight stretch, each the half circle about
+//! a point of the path. No join's outline lets that out of the stroke but
+//! a bevel's, and a cap within reach of a bevel stops at the bevel's edge
+//! ([`Rounding`]).
+//!
+//! At a miter a round end goes into the corner, for a centered band and
+//! for one that lies on the outside of the turn. The dash stops at the
+//! band's own corner, and its cap is the round end gone straight on from
+//! there, as far as the miter's far edge lets it ([`swept_cap`]): cut off
+//! more and more until the miter's point is all of it. Until the dash
+//! reaches the corner there is no miter, and once the dash has turned the
+//! corner the miter is whole, so nothing about the corner itself changes
+//! shape. The dasher moves the dash's edges for this and says how deep the
+//! cap is ([`Sweep`]). A band on the inside of a turn between straight
+//! segments does the same with the point it has there, which is the
+//! path's own corner: seen from the band's middle line that is a miter
+//! too.
 //!
 //! For any dash, the inner side of a bevel or round join routes through
 //! the vertex wherever a piece beside it is shorter than half the width.
@@ -45,11 +67,135 @@ use core::f64::consts::{FRAC_PI_2, PI};
 use kurbo::common::solve_quadratic;
 use kurbo::offset::offset_cubic;
 use kurbo::{
-    Affine, BezPath, Cap, CubicBez, Join, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg,
-    Point, QuadBez, Vec2,
+    Affine, BezPath, Cap, CubicBez, Join, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv,
+    PathEl, PathSeg, Point, QuadBez, Vec2,
 };
 
 use crate::math;
+
+/// Building a path without leaving this crate.
+///
+/// kurbo's `BezPath::push`, and with it `move_to`, `line_to` and the rest,
+/// is compiled in kurbo and called from here: one call for every element
+/// of every outline. Its `Extend` is generic, so it is compiled here and
+/// the element is written in place.
+pub(crate) trait Draw {
+    /// Append `el`.
+    fn put(&mut self, el: PathEl);
+
+    /// Append a `MoveTo`.
+    #[inline(always)]
+    fn start_at(&mut self, p: Point) {
+        self.put(PathEl::MoveTo(p));
+    }
+
+    /// Append a `LineTo`.
+    #[inline(always)]
+    fn line(&mut self, p: Point) {
+        self.put(PathEl::LineTo(p));
+    }
+
+    /// Append a `QuadTo`.
+    #[inline(always)]
+    fn quad(&mut self, p1: Point, p2: Point) {
+        self.put(PathEl::QuadTo(p1, p2));
+    }
+
+    /// Append a `CurveTo`.
+    #[inline(always)]
+    fn curve(&mut self, p1: Point, p2: Point, p3: Point) {
+        self.put(PathEl::CurveTo(p1, p2, p3));
+    }
+
+    /// Append a `ClosePath`.
+    #[inline(always)]
+    fn close(&mut self) {
+        self.put(PathEl::ClosePath);
+    }
+}
+
+impl Draw for BezPath {
+    #[inline(always)]
+    fn put(&mut self, el: PathEl) {
+        self.extend(core::iter::once(el));
+    }
+}
+
+/// An offset that stays within this fraction of the tolerance of one point
+/// is drawn as a line to its end; see [`collapsed_offset`].
+pub(crate) const COLLAPSE: f64 = 0.1;
+
+/// The end of `c`'s offset, if the whole offset has collapsed to a point.
+///
+/// `s` is the signed distance along the curve's normal, and the offset
+/// counts as collapsed when all of it stays within `eps` of where it
+/// starts. That is the offset of an arc towards its centre by its own
+/// radius: a rounded rectangle stroked inside by its corner radius, or
+/// centered at twice that. The radius of a cubic arc wavers by a millionth
+/// or so, so the true offset is a speck with cusps all along it, and
+/// `offset_cubic` fits it with hundreds of pieces, each far below the
+/// tolerance, which the region construction then has to cut against one
+/// another. A 120 by 40 rectangle with corners of radius 8 took 2.9 ms at
+/// that width against 5 µs just beside it, and came out as 1,238 elements.
+///
+/// Whether it has collapsed is read from points along the offset. A curve
+/// whose offset starts and ends at one point with a long way round between
+/// would need its curvature to leave the collapsing value and return
+/// inside an eighth of the curve, which one cubic does not do while
+/// holding that value at nine points.
+#[inline]
+pub(crate) fn collapsed_offset(c: &CubicBez, s: f64, eps: f64) -> Option<Point> {
+    // Nearly every curve is ruled out here, from its control points alone.
+    // The offset's ends are the curve's ends moved `s` along the normals
+    // there, so they can only meet where the chord is no longer than
+    // `|s|` times the difference of those normals: where the curve turns
+    // enough, over its length, to be an arc of that radius. In squares,
+    // and with the angle `θ` between the end tangents, that needs
+    // `chord² <= 4 s² (1 - cos θ) + 2 eps²`, which is put here as a bound
+    // on `cos θ` and tested without a root.
+    let (t0, t1) = (c.p1 - c.p0, c.p3 - c.p2);
+    let most = 1.0 - ((c.p3 - c.p0).hypot2() - 2.0 * eps * eps) / (4.0 * s * s);
+    if most < 1.0 {
+        let (dot, scale) = (t0.dot(t1), most * most * t0.hypot2() * t1.hypot2());
+        let turns_enough = if most >= 0.0 {
+            dot <= 0.0 || dot * dot <= scale
+        } else {
+            dot < 0.0 && dot * dot >= scale
+        };
+        if !turns_enough {
+            return None;
+        }
+    }
+    collapsed_end(c, s, eps)
+}
+
+/// The points of [`collapsed_offset`], for a curve its control points
+/// have not ruled out. Kept out of line: next to no curve gets here.
+#[inline(never)]
+fn collapsed_end(c: &CubicBez, s: f64, eps: f64) -> Option<Point> {
+    let deriv = c.deriv();
+    let at = |t: f64| {
+        let tan = deriv.eval(t).to_vec2();
+        let hypot2 = tan.hypot2();
+        (hypot2 > 0.0).then(|| c.eval(t) + tan.turn_90() * (s / math::sqrt(hypot2)))
+    };
+    let start = at(0.0)?;
+    let end = at(1.0)?;
+    let near = |p: Point| (p - start).hypot2() <= eps * eps;
+    if !near(end) {
+        return None;
+    }
+    for k in 1..8 {
+        if !near(at(f64::from(k) / 8.0)?) {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+/// Set on an inner mark (see `Band::inner_marks`) whose line healed a
+/// joint that got no join, where the offsets may or may not cross.
+pub(crate) const HEALED: u32 = 1 << 31;
 
 /// Per-run parameters of the band expansion.
 #[derive(Copy, Clone)]
@@ -136,6 +282,10 @@ pub(crate) struct Pivot {
     /// The path across the window: the pieces of the run between its
     /// first and last mark, at most four.
     pub path: [Option<PathSeg>; 4],
+    /// The corner: its vertex, and the path's tangents into and out of it.
+    pub vertex: Point,
+    pub t_in: Vec2,
+    pub t_out: Vec2,
 }
 
 impl Pivot {
@@ -186,10 +336,10 @@ impl Pivot {
         curve_in * share(y, -self.before, from) + corner_part + curve_out * share(y, to, self.after)
     }
 
-    /// The unit direction the cut at `y` faces, for a band `width` wide.
-    fn ahead(&self, y: f64, width: f64) -> Vec2 {
-        let t = self.t_start * (1.0 / math::hypot(self.t_start.x, self.t_start.y));
-        rotate(t, self.turned(y, width))
+    /// The path's unit direction at the window's start. Turned by
+    /// [`Pivot::turned`], it is the way the cut faces.
+    fn unit_start(&self) -> Vec2 {
+        self.t_start * (1.0 / math::hypot(self.t_start.x, self.t_start.y))
     }
 
     /// Where the inner end of the cut at `y` along the path is, along the
@@ -224,18 +374,63 @@ impl Pivot {
     /// Where the cut from `inner` to `outer` crosses the path. A one-sided
     /// band's end on the path is that end itself.
     fn on_path(&self, inner: Point, outer: Point) -> Point {
-        let line = Line::new(inner, outer);
+        let across = outer - inner;
+        let len2 = across.hypot2();
         let mut best: Option<(f64, Point)> = None;
         for seg in self.path.iter().flatten() {
-            for hit in seg.intersect_line(line) {
-                let miss = math::abs(hit.line_t - 0.5);
-                if best.is_none_or(|(m, _)| miss < m) {
-                    best = Some((miss, line.eval(hit.line_t)));
+            let (ts, n) = line_crossings(seg, inner, across);
+            for &t in &ts[..n] {
+                let at = seg.eval(t);
+                let along = (at - inner).dot(across) / len2;
+                let miss = math::abs(along - 0.5);
+                if (0.0..=1.0).contains(&along) && best.is_none_or(|(m, _)| miss < m) {
+                    best = Some((miss, at));
                 }
             }
         }
         best.map_or(inner.midpoint(outer), |(_, at)| at)
     }
+}
+
+/// What a dash with round caps needs at miter and bevel corners where it
+/// turns no cut, for [`Band::run_dash`]. See the module docs.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct Rounding {
+    /// For the start and the end cap, how far it has gone into the miter of
+    /// the corner the dash starts or ends in.
+    pub sweeps: [Option<Sweep>; 2],
+    /// For the start and the end cap, the bevel chord of the corner the cap
+    /// faces, where that corner is within the cap's reach.
+    pub chords: [Option<(Point, Point)>; 2],
+}
+
+/// A round cap gone on into a miter: the dash stops at the band's own
+/// corner, where its middle line turns, and its cap has kept going
+/// straight, `depth` past there, as far as the miter lets it. See
+/// [`swept_cap`].
+///
+/// A centered band's corner is the path's vertex. A band on the outside of
+/// the turn has its corner further on, so its dash arrives there along a
+/// straight stretch off the path. One on the inside has it short of the
+/// vertex, and its dash stops there.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Sweep {
+    /// How far past the band's corner the cap's center is: from 0, the
+    /// usual cap about the corner, to `(w/2)·tan(θ/2)` for a band `w` wide
+    /// and a turn of `θ`, where the miter is whole.
+    pub depth: f64,
+    /// The unit direction from the corner along the segment on its other
+    /// side, the one the dash is not on.
+    pub away: Vec2,
+}
+
+/// What lets a dash's curves be cut from the fitted offsets of the whole
+/// segments they are pieces of, for [`Band::run_dash`]; see [`crate::fit`].
+pub(crate) struct Whole<'a> {
+    pub fits: &'a mut crate::fit::Fits,
+    /// For each element of the dash, the segment it is a piece of and the
+    /// parameters it runs between.
+    pub from: &'a [crate::fit::From],
 }
 
 /// Hermite from 0 to 1 over `[0, 1]` with slope `m` at both ends.
@@ -269,11 +464,22 @@ pub(crate) struct Band<'a> {
     /// nothing, leaving the boundary accumulators intact. The region
     /// construction uses this to read a raw offset boundary directly.
     pub(crate) suppress_finish: bool,
+    /// Where to note the inner corners of a raw offset, as the index of
+    /// the element that connects the two offsets across each. The region
+    /// construction cuts the corner there (see `region`).
+    pub(crate) inner_marks: Option<&'a mut alloc::vec::Vec<u32>>,
+    /// Whether the joint the band last passed got no join, for turning too
+    /// little.
+    unjoined: bool,
     /// Set while [`Band::run_dash`] runs.
     dash: bool,
     /// The dash's start and end edges where they are going round a
-    /// corner; see [`Band::run_dash`].
-    pivots: [Option<Pivot>; 2],
+    /// corner; see [`Band::run_dash`]. Borrowed: a pivot is several
+    /// hundred bytes, and a band is made for every dash.
+    pivots: [Option<&'a Pivot>; 2],
+    /// Set by [`Band::run_dash`] for a dash with round caps that turns no
+    /// cut at a miter or a bevel.
+    rounding: Rounding,
     /// For each of those, how many elements the left and right boundaries
     /// held when the run reached each of the pivot's marks.
     marked: [[(usize, usize); 4]; 2],
@@ -282,9 +488,14 @@ pub(crate) struct Band<'a> {
     /// The index of the drawing element whose leading join is being
     /// emitted, while `do_join` runs between two elements.
     boundary: Option<usize>,
-    /// Chords of the drawing elements on either side of `boundary`.
-    prev_chord: f64,
-    next_chord: f64,
+    /// Chords of the drawing elements on either side of `boundary`. Their
+    /// lengths are only asked for at a dash's bevel and round joins.
+    prev_chord: Vec2,
+    next_chord: Vec2,
+    /// The fitted offsets of the dash's segments, where its curves are cut
+    /// from them (see [`crate::fit`]), and whether any was.
+    whole: Option<Whole<'a>>,
+    whole_cut: bool,
 }
 
 impl<'a> Band<'a> {
@@ -295,8 +506,13 @@ impl<'a> Band<'a> {
         scratch: &'a mut BezPath,
         out: &'a mut BezPath,
     ) -> Self {
-        left.truncate(0);
-        right.truncate(0);
+        // Nearly always empty already, and kurbo's `truncate` is a call.
+        if !left.elements().is_empty() {
+            left.truncate(0);
+        }
+        if !right.elements().is_empty() {
+            right.truncate(0);
+        }
         Band {
             p,
             left,
@@ -309,13 +525,18 @@ impl<'a> Band<'a> {
             last_pt: Point::ORIGIN,
             last_tan: Vec2::ZERO,
             suppress_finish: false,
+            inner_marks: None,
+            unjoined: false,
             dash: false,
             pivots: [None, None],
+            rounding: Rounding::default(),
             marked: [[(0, 0); 4]; 2],
             drawn: 0,
             boundary: None,
-            prev_chord: 0.0,
-            next_chord: 0.0,
+            prev_chord: Vec2::ZERO,
+            next_chord: Vec2::ZERO,
+            whole: None,
+            whole_cut: false,
         }
     }
 
@@ -327,13 +548,28 @@ impl<'a> Band<'a> {
     /// `pivots` holds the dash's start and end edges where they are going
     /// round a corner. The run then covers that corner's whole window, and
     /// the band cuts it back to the edge's pivoting cut (see [`Pivot`]).
-    pub(crate) fn run_dash(&mut self, els: &[PathEl], pivots: [Option<Pivot>; 2]) {
+    ///
+    /// `rounding` is set for a dash whose round caps go into a miter or
+    /// stop at a bevel instead of pivoting (see the module docs).
+    pub(crate) fn run_dash(
+        &mut self,
+        els: &[PathEl],
+        pivots: [Option<&'a Pivot>; 2],
+        rounding: Rounding,
+        whole: Option<Whole<'a>>,
+    ) {
         self.dash = true;
         self.pivots = pivots;
-        self.marked = [[(0, 0); 4]; 2];
+        self.rounding = rounding;
+        self.whole = whole;
+        if pivots[0].is_some() || pivots[1].is_some() {
+            self.marked = [[(0, 0); 4]; 2];
+        }
         self.run(els.iter().copied());
         self.dash = false;
         self.pivots = [None, None];
+        self.rounding = Rounding::default();
+        self.whole = None;
     }
 
     /// Expand a stream of path elements. One or more subpaths, all sharing
@@ -348,7 +584,7 @@ impl<'a> Band<'a> {
     /// after canonicalization, so it can still be subnormal and gets the
     /// underflow-aware gate.
     pub(crate) fn run(&mut self, els: impl IntoIterator<Item = PathEl>) {
-        for el in els {
+        for (ix, el) in els.into_iter().enumerate() {
             let p0 = self.last_pt;
             match el {
                 PathEl::MoveTo(p) => {
@@ -356,6 +592,7 @@ impl<'a> Band<'a> {
                     self.start_pt = p;
                     self.last_pt = p;
                     self.drawn = 0;
+                    self.whole_cut = false;
                 }
                 PathEl::LineTo(p1) => {
                     if p1 != p0 {
@@ -370,7 +607,7 @@ impl<'a> Band<'a> {
                         let q = QuadBez::new(p0, p1, p2);
                         let (tan0, tan1) = tangents(&PathSeg::Quad(q));
                         self.join_into(tan0, p2 - p0);
-                        self.do_cubic(q.raise());
+                        self.do_curve(q.raise(), ix);
                         self.last_tan = tan1;
                     }
                 }
@@ -379,7 +616,7 @@ impl<'a> Band<'a> {
                         let c = CubicBez::new(p0, p1, p2, p3);
                         let (tan0, tan1) = tangents(&PathSeg::Cubic(c));
                         self.join_into(tan0, p3 - p0);
-                        self.do_cubic(c);
+                        self.do_curve(c, ix);
                         self.last_tan = tan1;
                     }
                 }
@@ -402,7 +639,6 @@ impl<'a> Band<'a> {
     /// on, and records the boundaries where a pivot asks for it, for
     /// [`Band::run_dash`].
     fn join_into(&mut self, tan0: Vec2, chord: Vec2) {
-        let chord = math::hypot(chord.x, chord.y);
         self.next_chord = chord;
         let i = self.drawn;
         self.boundary = Some(i);
@@ -445,68 +681,148 @@ impl<'a> Band<'a> {
 
     fn do_line(&mut self, tangent: Vec2, p1: Point) {
         let n = Self::unit_norm(tangent);
-        self.left.line_to(p1 - self.p.d_left * n);
-        self.right.line_to(p1 + self.p.d_right * n);
+        self.left.line(p1 - self.p.d_left * n);
+        self.right.line(p1 + self.p.d_right * n);
         self.last_pt = p1;
     }
 
-    fn do_cubic(&mut self, c: CubicBez) {
-        // Degenerate-linear detection, ported from kurbo. Project the
-        // control points onto a reference chord; if the polygon is monotone
-        // and flat within tolerance, treat the cubic as a line that may
-        // carry cusps. This is offset_cubic's documented precondition.
-        let chord = c.p3 - c.p0;
-        let mut chord_ref = chord;
-        let mut chord_ref_hypot2 = chord_ref.hypot2();
-        let d01 = c.p1 - c.p0;
-        if d01.hypot2() > chord_ref_hypot2 {
-            chord_ref = d01;
-            chord_ref_hypot2 = chord_ref.hypot2();
+    /// Offset the curve `c`, element `ix` of the stream: from the fitted
+    /// offset of the whole segment it is a piece of, where there is one,
+    /// and on its own otherwise.
+    fn do_curve(&mut self, c: CubicBez, ix: usize) {
+        if self.whole.is_some() && self.cut_whole(c, ix) {
+            return;
         }
-        let d23 = c.p3 - c.p2;
-        if d23.hypot2() > chord_ref_hypot2 {
-            chord_ref = d23;
-            chord_ref_hypot2 = chord_ref.hypot2();
+        self.do_cubic(c);
+    }
+
+    /// [`Band::do_whole`] with the fits the band holds: whether it drew.
+    #[inline(never)]
+    fn cut_whole(&mut self, c: CubicBez, ix: usize) -> bool {
+        let Some(mut whole) = self.whole.take() else {
+            return false;
+        };
+        let done = self.do_whole(&mut whole, c, ix).is_some();
+        self.whole = Some(whole);
+        done
+    }
+
+    /// Give both boundaries their stretch of the whole segment's fitted
+    /// offsets, between the cuts at the piece's two ends. `None`, with
+    /// nothing drawn, where the segment is not fitted whole or a cut is
+    /// not found.
+    fn do_whole(&mut self, whole: &mut Whole<'a>, c: CubicBez, ix: usize) -> Option<()> {
+        let &(j, t0, t1) = whole.from.get(ix)?;
+        if j == crate::fit::NO_SEGMENT {
+            return None;
         }
-        let p0 = c.p0.to_vec2().dot(chord_ref);
-        let p1 = c.p1.to_vec2().dot(chord_ref);
-        let p2 = c.p2.to_vec2().dot(chord_ref);
-        let p3 = c.p3.to_vec2().dot(chord_ref);
-        const ENDPOINT_D: f64 = 0.01;
-        if p3 <= p0
-            || p1 > p2
-            || p1 < p0 + ENDPOINT_D * (p3 - p0)
-            || p2 > p3 - ENDPOINT_D * (p3 - p0)
-        {
-            let x01 = d01.cross(chord_ref);
-            let x23 = d23.cross(chord_ref);
-            let x03 = chord.cross(chord_ref);
-            let thresh = self.p.tolerance * self.p.tolerance * chord_ref_hypot2;
-            if x01 * x01 < thresh && x23 * x23 < thresh && x03 * x03 < thresh {
-                // Control points nearly collinear: handle as line(s).
-                let midpoint = c.p0.midpoint(c.p3);
-                let ref_vec = chord_ref * (1.0 / chord_ref_hypot2);
-                let ref_pt = midpoint - 0.5 * (p0 + p3) * ref_vec;
-                self.do_linear(c, [p0, p1, p2, p3], ref_pt, ref_vec);
-                return;
+        let (tan0, tan1) = tangents(&PathSeg::Cubic(c));
+        let tolerance = self.p.tolerance;
+        let sides = [-self.p.d_left, self.p.d_right];
+        let mut cuts = [None; 2];
+        for (side, &d) in sides.iter().enumerate() {
+            if d == 0.0 {
+                continue;
             }
+            let fit = whole
+                .fits
+                .side(j as usize, side, d, tolerance, self.scratch)?;
+            let (start, end) = whole.fits.ends(fit);
+            let a = if t0 <= 0.0 {
+                start
+            } else {
+                whole.fits.cut(fit, t0, c.p0, tan0, d, tolerance)?
+            };
+            let b = if t1 >= 1.0 {
+                end
+            } else {
+                whole.fits.cut(fit, t1, c.p3, tan1, d, tolerance)?
+            };
+            if b < a {
+                return None;
+            }
+            cuts[side] = Some((fit, a, b));
+        }
+        for (side, cut) in cuts.into_iter().enumerate() {
+            let boundary = if side == 0 {
+                &mut *self.left
+            } else {
+                &mut *self.right
+            };
+            let Some((fit, a, b)) = cut else {
+                // The band's edge on the path is the path.
+                boundary.curve(c.p1, c.p2, c.p3);
+                continue;
+            };
+            whole.fits.write(fit, a, b, self.scratch);
+            let els = self.scratch.elements();
+            let Some(PathEl::MoveTo(start)) = els.first().copied() else {
+                continue;
+            };
+            if let [PathEl::MoveTo(_)] = boundary.elements() {
+                // The dash starts here, on the fitted offset, a hair off
+                // the true one the join put it at.
+                boundary.elements_mut()[0] = PathEl::MoveTo(start);
+            } else {
+                continue_past_rounding(boundary, start);
+            }
+            boundary.extend(els[1..].iter().copied());
+        }
+        self.last_pt = c.p3;
+        self.whole_cut = true;
+        Some(())
+    }
+
+    fn do_cubic(&mut self, c: CubicBez) {
+        if let Some((p, ref_pt, ref_vec)) = flat_line(&c, self.p.tolerance) {
+            // Control points nearly collinear: handle as line(s).
+            self.do_linear(c, p, ref_pt, ref_vec);
+            return;
         }
 
+        let eps = COLLAPSE * self.p.tolerance;
         if self.p.d_left == 0.0 {
-            self.left.curve_to(c.p1, c.p2, c.p3);
+            self.left.curve(c.p1, c.p2, c.p3);
+        } else if let Some(end) = collapsed_offset(&c, -self.p.d_left, eps) {
+            continue_past_rounding(self.left, end);
         } else {
-            offset_cubic(c, -self.p.d_left, self.p.tolerance, self.scratch);
-            heal_start(self.left, self.scratch);
+            offset_piece(c, -self.p.d_left, self.p.tolerance, self.scratch);
+            let healed = heal_start(self.left, self.scratch, self.p.raw_offset);
+            self.mark_healed(healed, true);
             self.left.extend(self.scratch.iter().skip(1));
         }
         if self.p.d_right == 0.0 {
-            self.right.curve_to(c.p1, c.p2, c.p3);
+            self.right.curve(c.p1, c.p2, c.p3);
+        } else if let Some(end) = collapsed_offset(&c, self.p.d_right, eps) {
+            continue_past_rounding(self.right, end);
         } else {
-            offset_cubic(c, self.p.d_right, self.p.tolerance, self.scratch);
-            heal_start(self.right, self.scratch);
+            offset_piece(c, self.p.d_right, self.p.tolerance, self.scratch);
+            let healed = heal_start(self.right, self.scratch, self.p.raw_offset);
+            self.mark_healed(healed, false);
             self.right.extend(self.scratch.iter().skip(1));
         }
         self.last_pt = c.p3;
+    }
+
+    /// Note the line that just healed a raw offset onto the next curve's
+    /// offset, on the left boundary or the right. Where no join is drawn,
+    /// at a joint that barely turns, that line is all there is between
+    /// the two offsets, and on the inside of the turn they cross beside
+    /// it, as at any inner corner (see `inner_marks`).
+    fn mark_healed(&mut self, healed: bool, left: bool) {
+        // After a join, the boundary already stands where the offset
+        // starts, and a line that heals what is left of the gap is no
+        // corner: the join's own shape must stay as it is.
+        if !healed || !self.p.raw_offset || !self.unjoined {
+            return;
+        }
+        if let Some(marks) = self.inner_marks.as_mut() {
+            let side = if left { &*self.left } else { &*self.right };
+            let at = (side.elements().len() - 1) as u32;
+            if marks.last().map(|m| m & !HEALED) != Some(at) {
+                marks.push(at | HEALED);
+            }
+        }
     }
 
     /// A cubic that is actually linear, possibly with interior cusps.
@@ -559,8 +875,8 @@ impl<'a> Band<'a> {
         let nr = self.p.d_right * n;
         let p0 = self.last_pt;
         if self.left.elements().is_empty() {
-            self.left.move_to(p0 - nl);
-            self.right.move_to(p0 + nr);
+            self.left.start_at(p0 - nl);
+            self.right.start_at(p0 + nr);
             self.start_tan = tan0;
             self.start_norm = n;
             return;
@@ -571,7 +887,8 @@ impl<'a> Band<'a> {
         let dot = ab.dot(cd);
         let hypot = math::hypot(cross, dot);
         // Omit the join entirely for nearly straight continuations.
-        if dot > 0.0 && cross.abs() < hypot * self.p.join_thresh {
+        self.unjoined = dot > 0.0 && cross.abs() < hypot * self.p.join_thresh;
+        if self.unjoined {
             return;
         }
         // One-sided bands: when the offset side is the inner side of this
@@ -593,11 +910,11 @@ impl<'a> Band<'a> {
             // Crossing tip: emit no join fan and route through the vertex,
             // so the sibling lobe's band can tile the other side of it.
             if one_sided_outer_left {
-                self.left.line_to(p0);
-                self.left.line_to(p0 - nl);
+                self.left.line(p0);
+                self.left.line(p0 - nl);
             } else {
-                self.right.line_to(p0);
-                self.right.line_to(p0 + nr);
+                self.right.line(p0);
+                self.right.line(p0 + nr);
             }
             return;
         }
@@ -610,13 +927,13 @@ impl<'a> Band<'a> {
             if self.inner_clip(ab, cd, cross, p0, nr, false) {
                 return;
             }
-            self.right.line_to(p0);
+            self.right.line(p0);
         } else if cross < 0.0 && self.p.d_right == 0.0 && self.p.d_left > 0.0 {
             // Left side is inner (left turn).
             if self.inner_clip(ab, cd, cross, p0, nl, true) {
                 return;
             }
-            self.left.line_to(p0);
+            self.left.line(p0);
         }
         // Inside a dash, a piece shorter than half the width beside this
         // corner cannot cover the notch that the direct inner route of a
@@ -625,9 +942,10 @@ impl<'a> Band<'a> {
         // Routing through the vertex adds the two strips instead. Miters
         // already route that way.
         let half = 0.5 * self.p.width();
+        let short = |chord: Vec2| math::hypot(chord.x, chord.y) < half;
         if self.dash
             && self.boundary.is_some()
-            && (self.prev_chord < half || self.next_chord < half)
+            && (short(self.prev_chord) || short(self.next_chord))
             && !(self.p.join == Join::Miter && miter_ok)
         {
             if cross > 0.0 && self.p.d_right > 0.0 {
@@ -636,6 +954,13 @@ impl<'a> Band<'a> {
                 continue_to(self.left, p0);
             }
         }
+        // On the inside of the turn a boundary gets one line here, from
+        // the end of one offset to the start of the next.
+        let inner_at = if cross > 0.0 {
+            self.right.elements().len()
+        } else {
+            self.left.elements().len()
+        };
         match self.p.join {
             Join::Bevel => {
                 self.bevel_to(p0, nl, nr);
@@ -651,9 +976,9 @@ impl<'a> Band<'a> {
                         let fp_this = p0 - nl;
                         let h = ab.cross(fp_this - fp_last) / cross;
                         let miter_pt = fp_this - cd * h;
-                        self.left.line_to(miter_pt);
+                        self.left.line(miter_pt);
                         if self.p.d_right > 0.0 {
-                            self.right.line_to(p0);
+                            self.right.line(p0);
                         }
                     } else if cross < 0.0 && self.p.d_right > 0.0 {
                         let last_n = Self::unit_norm(ab);
@@ -661,9 +986,9 @@ impl<'a> Band<'a> {
                         let fp_this = p0 + nr;
                         let h = ab.cross(fp_this - fp_last) / cross;
                         let miter_pt = fp_this - cd * h;
-                        self.right.line_to(miter_pt);
+                        self.right.line(miter_pt);
                         if self.p.d_left > 0.0 {
-                            self.left.line_to(p0);
+                            self.left.line(p0);
                         }
                     }
                 }
@@ -674,18 +999,31 @@ impl<'a> Band<'a> {
                 if angle > 0.0 {
                     // Left side is outer.
                     if self.p.d_right > 0.0 {
-                        self.right.line_to(p0 + nr);
+                        self.right.line(p0 + nr);
                     }
                     if self.p.d_left > 0.0 {
                         round_join(self.left, self.p.tolerance, p0, nl, angle);
                     }
                 } else {
                     if self.p.d_left > 0.0 {
-                        self.left.line_to(p0 - nl);
+                        self.left.line(p0 - nl);
                     }
                     if self.p.d_right > 0.0 {
                         round_join_rev(self.right, self.p.tolerance, p0, -nr, -angle);
                     }
+                }
+            }
+        }
+        if self.p.raw_offset {
+            if let Some(marks) = self.inner_marks.as_mut() {
+                let inner = if cross > 0.0 {
+                    &*self.right
+                } else {
+                    &*self.left
+                };
+                let els = inner.elements();
+                if els.len() == inner_at + 1 && matches!(els[inner_at], PathEl::LineTo(_)) {
+                    marks.push(inner_at as u32);
                 }
             }
         }
@@ -746,7 +1084,7 @@ impl<'a> Band<'a> {
         if let Some(PathEl::LineTo(p)) = side.elements_mut().last_mut() {
             *p = x;
         } else {
-            side.line_to(x);
+            side.line(x);
         }
         true
     }
@@ -754,10 +1092,10 @@ impl<'a> Band<'a> {
     /// Bevel connection to the new segment's start offsets (both sides).
     fn bevel_to(&mut self, p0: Point, nl: Vec2, nr: Vec2) {
         if self.p.d_left > 0.0 {
-            self.left.line_to(p0 - nl);
+            self.left.line(p0 - nl);
         }
         if self.p.d_right > 0.0 {
-            self.right.line_to(p0 + nr);
+            self.right.line(p0 + nr);
         }
     }
 
@@ -771,7 +1109,11 @@ impl<'a> Band<'a> {
         let half = 0.5 * self.p.width();
         // A dash edge going round a corner ends in a slanted cut, and its
         // cap sits across that cut, facing the way the cut has turned.
-        let [cap_start, cap_end] = self.pivot();
+        let [cap_start, cap_end] = if self.pivots[0].is_none() && self.pivots[1].is_none() {
+            [None, None]
+        } else {
+            self.pivot()
+        };
         self.out.extend(self.left.iter());
 
         let right_els = self.right.elements();
@@ -784,16 +1126,39 @@ impl<'a> Band<'a> {
                 to: right_end,
                 on_path,
                 shift,
+                chord: self.pivot_chord(1),
             };
             cut.cap(self.out, self.p.end_cap, tol, half, fwd, false);
         } else {
             // End cap across the band cross-section.
             let n_end = Self::unit_norm(self.last_tan);
-            let mid_end = self.last_pt + 0.5 * (self.p.d_right - self.p.d_left) * n_end;
-            let cap_n_end = -half * n_end; // current point (left end) minus midpoint
+            let mut mid_end = self.last_pt + 0.5 * (self.p.d_right - self.p.d_left) * n_end;
+            let mut cap_n_end = -half * n_end; // current point (left end) minus midpoint
+            // Boundaries cut from fitted offsets end a hair off the true
+            // ones, on the same normal, and the cap sits on their ends.
+            if self.whole_cut {
+                if let Some(left_end) = self.left.elements().last().and_then(|el| el.end_point()) {
+                    mid_end = left_end.midpoint(right_end);
+                    cap_n_end = 0.5 * (left_end - right_end);
+                }
+            }
             match self.p.end_cap {
-                Cap::Butt => self.out.line_to(right_end),
-                Cap::Round => round_cap(self.out, tol, mid_end, cap_n_end),
+                Cap::Butt => self.out.line(right_end),
+                Cap::Round => match self.rounding.sweeps[1] {
+                    Some(sweep) => swept_cap(
+                        self.out,
+                        tol,
+                        mid_end,
+                        unit(self.last_tan),
+                        sweep,
+                        half,
+                        right_end,
+                    ),
+                    None => {
+                        let chord = self.rounding.chords[1];
+                        round_cap_behind(self.out, tol, mid_end, cap_n_end, chord);
+                    }
+                },
                 Cap::Square => square_cap(self.out, false, mid_end, cap_n_end),
             }
         }
@@ -806,17 +1171,37 @@ impl<'a> Band<'a> {
                 to: left_start.unwrap(),
                 on_path,
                 shift: -shift,
+                chord: self.pivot_chord(0),
             };
             cut.cap(self.out, self.p.start_cap, tol, half, fwd, true);
         } else {
             let n0 = self.start_norm;
-            let mid_start = self.start_pt + 0.5 * (self.p.d_right - self.p.d_left) * n0;
-            let cap_n_start = half * n0;
+            let mut mid_start = self.start_pt + 0.5 * (self.p.d_right - self.p.d_left) * n0;
+            let mut cap_n_start = half * n0;
+            if self.whole_cut {
+                if let (Some(left_start), Some(right_start)) = (
+                    self.left.elements().first().and_then(|el| el.end_point()),
+                    right_els.first().and_then(|el| el.end_point()),
+                ) {
+                    mid_start = left_start.midpoint(right_start);
+                    cap_n_start = 0.5 * (right_start - left_start);
+                }
+            }
             match self.p.start_cap {
-                Cap::Butt => self.out.close_path(),
+                Cap::Butt => self.out.close(),
                 Cap::Round => {
-                    round_cap(self.out, tol, mid_start, cap_n_start);
-                    self.out.close_path();
+                    let left_start = self.left.elements().first().and_then(|el| el.end_point());
+                    match (self.rounding.sweeps[0], left_start) {
+                        (Some(sweep), Some(to)) => {
+                            let back = -unit(self.start_tan);
+                            swept_cap(self.out, tol, mid_start, back, sweep, half, to);
+                        }
+                        _ => {
+                            let chord = self.rounding.chords[0];
+                            round_cap_behind(self.out, tol, mid_start, cap_n_start, chord);
+                        }
+                    }
+                    self.out.close();
                 }
                 Cap::Square => square_cap(self.out, true, mid_start, cap_n_start),
             }
@@ -839,7 +1224,7 @@ impl<'a> Band<'a> {
     /// inner end, and the outer edge where the cut through that point,
     /// turned by [`Pivot::turned`], meets it.
     fn pivot(&mut self) -> [Option<(Vec2, Point)>; 2] {
-        if self.pivots == [None, None] {
+        if self.pivots.iter().all(Option::is_none) {
             return [None, None];
         }
         // Marks at the run's end.
@@ -869,7 +1254,12 @@ impl<'a> Band<'a> {
                     continue;
                 };
                 let gap = p1 - p0;
-                if math::hypot(gap.x, gap.y) > SLIVER * (1.0 + p1.to_vec2().hypot()) {
+                // Nearly every line is far longer than that, by a bound
+                // that takes no square root.
+                let bound = SLIVER * (1.0 + math::abs(p1.x) + math::abs(p1.y));
+                if gap.hypot2() > bound * bound
+                    || math::hypot(gap.x, gap.y) > SLIVER * (1.0 + p1.to_vec2().hypot())
+                {
                     i += 1;
                     continue;
                 }
@@ -899,14 +1289,14 @@ impl<'a> Band<'a> {
             }
             let pick = |rec: (usize, usize)| if pivot.inner_left { rec.0 } else { rec.1 };
             let (m1, m2) = (pick(self.marked[k][1]), pick(self.marked[k][2]));
-            if m2 <= m1 || m1 == 0 {
-                continue;
-            }
             let side = if pivot.inner_left {
                 &mut *self.left
             } else {
                 &mut *self.right
             };
+            if m2 <= m1 || m1 == 0 || m2 > side.elements().len() {
+                continue;
+            }
             let shift = straighten(side, m1, m2);
             for marked in &mut self.marked {
                 for rec in marked.iter_mut() {
@@ -954,13 +1344,24 @@ impl<'a> Band<'a> {
             } else {
                 -Self::unit_norm(pivot.t_start)
             };
-            let dir = rotate(out_dir, pivot.turned(pivot.x, width));
+            // The cut's direction and the way it faces are a quarter turn
+            // apart, so one turn serves both.
+            let turned = pivot.turned(pivot.x, width);
+            let (sin, cos) = (math::sin(turned), math::cos(turned));
+            let dir = rotated(out_dir, sin, cos);
             let reach = 4.0 * (width + pivot.before + pivot.after);
             let (inner, outer) = if pivot.inner_left {
                 (&mut *self.left, &mut *self.right)
             } else {
                 (&mut *self.right, &mut *self.left)
             };
+            // Under a band far wider than the path's features the inner
+            // boundary folds over itself, and cutting the end edge back
+            // can take the start edge's window with it. An edge whose
+            // window is no longer there keeps its place and its usual cap.
+            if ws_in.max(1) > inner.elements().len() {
+                continue;
+            }
             let (at, far) = if k == 1 {
                 let window = drawn_len(&inner.elements()[ws_in.max(1) - 1..]);
                 trim_back(inner, window - at_inner);
@@ -996,14 +1397,21 @@ impl<'a> Band<'a> {
             } else {
                 pivot.on_path(at, far)
             };
-            let ahead = pivot.ahead(pivot.x, width);
+            let ahead = rotated(pivot.unit_start(), sin, cos);
             caps[k] = Some((if k == 1 { ahead } else { -ahead }, on_path));
         }
         caps
     }
 
+    /// The bevel chord of the corner that the dash's start (0) or end (1)
+    /// edge is pivoting through, if the band bevels it.
+    fn pivot_chord(&self, k: usize) -> Option<(Point, Point)> {
+        let pivot = self.pivots[k]?;
+        bevel_chord(pivot.vertex, pivot.t_in, pivot.t_out, &self.p)
+    }
+
     /// The edge on the inside of `pivot`'s turn.
-    fn inner(&self, pivot: Pivot) -> &BezPath {
+    fn inner(&self, pivot: &Pivot) -> &BezPath {
         if pivot.inner_left {
             self.left
         } else {
@@ -1024,15 +1432,55 @@ impl<'a> Band<'a> {
             return;
         }
         self.out.extend(self.left.iter());
-        self.out.close_path();
+        self.out.close();
         let right_els = self.right.elements();
         let right_end = right_els[right_els.len() - 1].end_point().unwrap();
-        self.out.move_to(right_end);
+        self.out.start_at(right_end);
         extend_reversed(self.out, right_els);
-        self.out.close_path();
+        self.out.close();
         self.left.truncate(0);
         self.right.truncate(0);
     }
+}
+
+/// Degenerate-linear detection, ported from kurbo. Project the control
+/// points onto a reference chord; if the polygon is monotone and flat
+/// within `tolerance`, the cubic is a line that may carry cusps, which is
+/// `offset_cubic`'s documented precondition. Gives the projections, and the
+/// point and vector that map a projection back to a point.
+#[inline]
+pub(crate) fn flat_line(c: &CubicBez, tolerance: f64) -> Option<([f64; 4], Point, Vec2)> {
+    let chord = c.p3 - c.p0;
+    let mut chord_ref = chord;
+    let mut chord_ref_hypot2 = chord_ref.hypot2();
+    let d01 = c.p1 - c.p0;
+    if d01.hypot2() > chord_ref_hypot2 {
+        chord_ref = d01;
+        chord_ref_hypot2 = chord_ref.hypot2();
+    }
+    let d23 = c.p3 - c.p2;
+    if d23.hypot2() > chord_ref_hypot2 {
+        chord_ref = d23;
+        chord_ref_hypot2 = chord_ref.hypot2();
+    }
+    let p0 = c.p0.to_vec2().dot(chord_ref);
+    let p1 = c.p1.to_vec2().dot(chord_ref);
+    let p2 = c.p2.to_vec2().dot(chord_ref);
+    let p3 = c.p3.to_vec2().dot(chord_ref);
+    const ENDPOINT_D: f64 = 0.01;
+    if p3 <= p0 || p1 > p2 || p1 < p0 + ENDPOINT_D * (p3 - p0) || p2 > p3 - ENDPOINT_D * (p3 - p0) {
+        let x01 = d01.cross(chord_ref);
+        let x23 = d23.cross(chord_ref);
+        let x03 = chord.cross(chord_ref);
+        let thresh = tolerance * tolerance * chord_ref_hypot2;
+        if x01 * x01 < thresh && x23 * x23 < thresh && x03 * x03 < thresh {
+            let midpoint = c.p0.midpoint(c.p3);
+            let ref_vec = chord_ref * (1.0 / chord_ref_hypot2);
+            let ref_pt = midpoint - 0.5 * (p0 + p3) * ref_vec;
+            return Some(([p0, p1, p2, p3], ref_pt, ref_vec));
+        }
+    }
+    None
 }
 
 /// Re-anchor a ring whose seam join was inner-clipped.
@@ -1130,7 +1578,11 @@ pub(crate) fn drawn_segments(els: &[PathEl]) -> impl Iterator<Item = (usize, Pat
 
 /// `v` rotated by `angle` radians, from `+x` towards `+y`.
 pub(crate) fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    let (s, c) = (math::sin(angle), math::cos(angle));
+    rotated(v, math::sin(angle), math::cos(angle))
+}
+
+/// `v` rotated by the angle with sine `s` and cosine `c`.
+fn rotated(v: Vec2, s: f64, c: f64) -> Vec2 {
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -1256,12 +1708,152 @@ fn straighten(side: &mut BezPath, m1: usize, m2: usize) -> isize {
     added as isize - (m2 - m1) as isize
 }
 
+/// The parameters at which `seg` crosses the line through `at` along `dir`,
+/// in order, and how many there are.
+///
+/// kurbo's `intersect_line` solves for them in closed form, as a cubic in
+/// the curve's parameter. On a short piece of a gentle curve, and on a
+/// quadratic raised to a cubic, that cubic's leading coefficients are
+/// rounding noise, and the closed form loses the crossing or puts it in
+/// the wrong place. A band's edges are made of such pieces. So the
+/// crossings are found where they are: the curve's distance from the line
+/// is a cubic too, it runs one way between its turning points, which are
+/// the roots of a quadratic, and wherever it changes sign over such a
+/// stretch the crossing is closed in on.
+#[inline]
+fn line_crossings(seg: &PathSeg, at: Point, dir: Vec2) -> ([f64; 4], usize) {
+    // A band's edges on a polyline are all lines, and a dash's cut asks
+    // each of them, so the straight case is answered without a call.
+    if let PathSeg::Line(l) = *seg {
+        let off = |p: Point| dir.cross(p - at);
+        let (a, b) = (off(l.p0), off(l.p1));
+        return if a == 0.0 {
+            ([0.0; 4], 1)
+        } else if b == 0.0 {
+            ([1.0, 0.0, 0.0, 0.0], 1)
+        } else if (a < 0.0) != (b < 0.0) {
+            ([a / (a - b), 0.0, 0.0, 0.0], 1)
+        } else {
+            ([0.0; 4], 0)
+        };
+    }
+    curve_crossings(seg, at, dir)
+}
+
+/// [`line_crossings`] for a curve.
+#[inline(never)]
+fn curve_crossings(seg: &PathSeg, at: Point, dir: Vec2) -> ([f64; 4], usize) {
+    // The distance from the line, up to scale, as a cubic's Bézier weights.
+    let off = |p: Point| dir.cross(p - at);
+    let d = match *seg {
+        PathSeg::Line(l) => {
+            // Straight: at most the one crossing, where the distance's
+            // two ends divide the segment.
+            let (a, b) = (off(l.p0), off(l.p1));
+            return if a == 0.0 {
+                ([0.0; 4], 1)
+            } else if b == 0.0 {
+                ([1.0, 0.0, 0.0, 0.0], 1)
+            } else if (a < 0.0) != (b < 0.0) {
+                ([a / (a - b), 0.0, 0.0, 0.0], 1)
+            } else {
+                ([0.0; 4], 0)
+            };
+        }
+        PathSeg::Quad(q) => {
+            let (a, b, c) = (off(q.p0), off(q.p1), off(q.p2));
+            [a, a + (b - a) * (2.0 / 3.0), c + (b - c) * (2.0 / 3.0), c]
+        }
+        PathSeg::Cubic(c) => [off(c.p0), off(c.p1), off(c.p2), off(c.p3)],
+    };
+    let eval = |t: f64| {
+        let mt = 1.0 - t;
+        let (a, b, c) = (
+            mt * d[0] + t * d[1],
+            mt * d[1] + t * d[2],
+            mt * d[2] + t * d[3],
+        );
+        mt * (mt * a + t * b) + t * (mt * b + t * c)
+    };
+    // Where the distance turns: the roots of its derivative.
+    let (a, b, c) = (d[1] - d[0], d[2] - d[1], d[3] - d[2]);
+    let mut stops = [1.0; 3];
+    let mut n_stops = 0;
+    for r in solve_quadratic(a, 2.0 * (b - a), a - 2.0 * b + c) {
+        if r > 0.0 && r < 1.0 {
+            stops[n_stops] = r;
+            n_stops += 1;
+        }
+    }
+    if n_stops == 2 && stops[0] > stops[1] {
+        stops.swap(0, 1);
+    }
+    let mut found = ([0.0; 4], 0);
+    let mut push = |t: f64| {
+        found.0[found.1] = t;
+        found.1 += 1;
+    };
+    let (mut lo, mut f_lo) = (0.0, d[0]);
+    for &hi in &stops[..=n_stops] {
+        let f_hi = if hi == 1.0 { d[3] } else { eval(hi) };
+        if f_lo == 0.0 {
+            push(lo);
+        } else if f_hi != 0.0 && (f_lo < 0.0) != (f_hi < 0.0) {
+            // Newton's steps from where the chord crosses, each kept
+            // inside the stretch that still holds the change of sign: a
+            // step that leaves it gives way to halving it.
+            let (mut lo, mut hi) = (lo, hi);
+            let mut t = lo + (hi - lo) * (f_lo / (f_lo - f_hi));
+            for _ in 0..64 {
+                if !(t > lo && t < hi) {
+                    t = 0.5 * (lo + hi);
+                }
+                let f = eval(t);
+                if f == 0.0 {
+                    break;
+                }
+                if (f < 0.0) == (f_lo < 0.0) {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+                let mt = 1.0 - t;
+                let slope = 3.0 * (mt * (mt * a + 2.0 * t * b) + t * t * c);
+                let next = t - f / slope;
+                if !(next > lo && next < hi) {
+                    if hi - lo <= 4.0 * f64::EPSILON {
+                        break;
+                    }
+                    t = 0.5 * (lo + hi);
+                } else if math::abs(next - t) <= 2.0 * f64::EPSILON {
+                    t = next;
+                    break;
+                } else {
+                    t = next;
+                }
+            }
+            push(t);
+        }
+        (lo, f_lo) = (hi, f_hi);
+    }
+    if f_lo == 0.0 {
+        push(1.0);
+    }
+    found
+}
+
 /// The first place, along the ray from `at` in direction `dir` (a unit
 /// vector) no further than `reach`, where `side` crosses it, as an element
 /// index and a parameter on it.
+///
+/// A ray that passes through a joint of `side` crosses there, though the
+/// curves on either side may each put the crossing a rounding error past
+/// their own end and report none. That is no rare ray: at a symmetric
+/// corner, the cut of a dash edge that lies exactly on the vertex runs from
+/// the inner corner straight through the vertex. So a ray with no other
+/// crossing takes the first joint that lies on it.
 fn ray_hit(side: &BezPath, at: Point, dir: Vec2, reach: f64) -> Option<(usize, f64)> {
     let els = side.elements();
-    let line = Line::new(at, at + reach * dir);
     let mut best: Option<(f64, usize, f64)> = None;
     for i in 1..els.len() {
         let Some(p0) = els[i - 1].end_point() else {
@@ -1270,9 +1862,31 @@ fn ray_hit(side: &BezPath, at: Point, dir: Vec2, reach: f64) -> Option<(usize, f
         let Some(seg) = seg_from(p0, els[i]) else {
             continue;
         };
-        for hit in seg.intersect_line(line) {
-            if best.is_none_or(|(t, ..)| hit.line_t < t) {
-                best = Some((hit.line_t, i, hit.segment_t));
+        let (ts, n) = line_crossings(&seg, at, dir);
+        for &t in &ts[..n] {
+            let along = (seg.eval(t) - at).dot(dir);
+            if (0.0..=reach).contains(&along) && best.is_none_or(|(b, ..)| along < b) {
+                best = Some((along, i, t));
+            }
+        }
+    }
+    if best.is_none() {
+        // How far off the ray a joint may lie and still be on it: far less
+        // than anything drawn, far more than a crossing is ever misplaced.
+        let slack = 1e-7 * reach;
+        for i in 1..els.len() {
+            let (Some(p0), Some(p1)) = (els[i - 1].end_point(), els[i].end_point()) else {
+                continue;
+            };
+            for (joint, t) in [(p0, 0.0), (p1, 1.0)] {
+                let to = joint - at;
+                let along = to.dot(dir);
+                if (0.0..=reach).contains(&along)
+                    && math::abs(to.cross(dir)) <= slack
+                    && best.is_none_or(|(b, ..)| along < b)
+                {
+                    best = Some((along, i, t));
+                }
             }
         }
     }
@@ -1337,54 +1951,81 @@ struct Cut {
     /// How far along the cut, towards `to`, the band's middle is from the
     /// path.
     shift: f64,
+    /// The outer edge of the corner's bevel, which a round cap stops at
+    /// (see [`half_circle_behind`]).
+    chord: Option<(Point, Point)>,
 }
 
 impl Cut {
-    /// Draw the cut with `cap` on it, facing `fwd`, a unit vector. A round
-    /// cap is the half ellipse over the whole cut, `half` deep. A square
+    /// Draw the cut with `cap` on it, facing `fwd`, a unit vector. Either
     /// cap is as wide as the band and `half` deep, set where the band's
-    /// middle crosses the cut, and the rest of the cut is butt. Where the
-    /// cut is square to the band, both are the usual caps exactly. `close`
-    /// ends a start cap, back at the run's first point.
+    /// middle crosses the cut, and the rest of the cut is butt: the half
+    /// circle about that point for a round cap, the rectangle for a square
+    /// one. Where the cut is square to the band, both are the usual caps
+    /// exactly. A half circle about the band's middle stays inside the
+    /// stroke however the cut has turned, which a cap stretched over the
+    /// whole of a slanted cut does not. `close` ends a start cap, back at
+    /// the run's first point.
     fn cap(&self, out: &mut BezPath, cap: Cap, tolerance: f64, half: f64, fwd: Vec2, close: bool) {
         let along = self.to - self.from;
         let len = math::hypot(along.x, along.y);
         let depth = half * fwd;
-        match cap {
-            Cap::Square if len > 0.0 => {
-                let u = along * (1.0 / len);
-                let mid = self.on_path + self.shift * u;
-                let (a, b) = (mid - half * u, mid + half * u);
-                if a != self.from {
-                    out.line_to(a);
-                }
-                out.line_to(a + depth);
-                out.line_to(b + depth);
-                out.line_to(b);
+        if len > 0.0 && cap != Cap::Butt {
+            let u = along * (1.0 / len);
+            // The band's middle along the cut, and how much of the cut the
+            // cap takes either side of it. A cap that ends within a sliver
+            // of the cut's end ends on it: a cut square to the band is all
+            // cap, as it always was.
+            let at = ((self.on_path - self.from).dot(u) + self.shift).clamp(0.0, len);
+            let r = half.min(at).min(len - at);
+            let sliver = SLIVER * (1.0 + len);
+            let a = if at - r <= sliver {
+                self.from
+            } else {
+                self.from + (at - r) * u
+            };
+            let b = if at + r >= len - sliver {
+                self.to
+            } else {
+                self.from + (at + r) * u
+            };
+            if a != self.from {
+                out.line(a);
             }
-            Cap::Round if len > 0.0 => {
-                let mid = self.from.midpoint(self.to);
-                let across = self.from - mid;
-                let m = Affine::new([across.x, across.y, depth.x, depth.y, mid.x, mid.y]);
-                unit_arc(tolerance, 0.0, PI, |p1, p2, p3| {
-                    out.curve_to(m * p1, m * p2, m * p3);
-                });
-                // End exactly on the cut's end. An ulp short, the outline
-                // would close with an edge too short to have a side.
+            if cap == Cap::Square {
+                out.line(a + depth);
+                out.line(b + depth);
+                out.line(b);
+            } else {
+                // The half circle from `a` round to `b`, on the side `fwd`
+                // faces.
+                let mid = a.midpoint(b);
+                let across = a - mid;
+                let deep = r * fwd;
+                let sign = if across.cross(deep) < 0.0 { -1.0 } else { 1.0 };
+                if !half_circle_behind(out, tolerance, mid, across, sign, self.chord) {
+                    let m = Affine::new([across.x, across.y, deep.x, deep.y, mid.x, mid.y]);
+                    unit_arc(tolerance, 0.0, PI, |p1, p2, p3| {
+                        out.curve(m * p1, m * p2, m * p3);
+                    });
+                }
+                // End exactly on the cut. An ulp off it, the outline would
+                // close with an edge too short to have a side.
                 if let Some(PathEl::CurveTo(_, _, end)) = out.elements_mut().last_mut() {
-                    *end = self.to;
+                    *end = b;
                 }
-                if close {
-                    out.close_path();
+                if b == self.to {
+                    if close {
+                        out.close();
+                    }
+                    return;
                 }
-                return;
             }
-            _ => {}
         }
         if close {
-            out.close_path();
+            out.close();
         } else {
-            out.line_to(self.to);
+            out.line(self.to);
         }
     }
 }
@@ -1401,22 +2042,100 @@ pub(crate) fn seg_el(seg: &PathSeg) -> PathEl {
 /// Continue `side` to `pt`, unless it already ends there.
 fn continue_to(side: &mut BezPath, pt: Point) {
     if side.elements().last().and_then(|el| el.end_point()) != Some(pt) {
-        side.line_to(pt);
+        side.line(pt);
+    }
+}
+
+/// Continue `side` to `pt`, unless it ends there already to within
+/// rounding.
+///
+/// This draws a collapsed offset; see [`collapsed_offset`]. At exactly the
+/// collapsing width the offset's end is the point the boundary stands on,
+/// worked out again, and lines an ulp long between such points cross one
+/// another at random: four of them at each corner of a rounded rectangle,
+/// which sent it down the slow path of the region construction.
+fn continue_past_rounding(side: &mut BezPath, pt: Point) {
+    let there = side
+        .elements()
+        .last()
+        .and_then(|el| el.end_point())
+        .is_some_and(|current| {
+            let gap = current - pt;
+            math::hypot(gap.x, gap.y) <= SLIVER * (1.0 + pt.to_vec2().hypot())
+        });
+    if !there {
+        side.line(pt);
     }
 }
 
 /// Connect `side`'s current endpoint to `offset`'s start point if they
-/// differ. They coincide exactly after a regular join. An inner clip leaves
-/// the boundary at the clip point instead, and a curve offset has to start
-/// from its true offset origin.
-fn heal_start(side: &mut BezPath, offset: &BezPath) {
+/// differ, and say whether a line was added. They coincide exactly after a
+/// regular join. An inner clip leaves the boundary at the clip point
+/// instead, and a curve offset has to start from its true offset origin.
+///
+/// A `raw` offset takes no line for a gap of rounding size. After a join
+/// the two points are the same point worked out twice, and a line an ulp
+/// long between them would stand between the join's own line and the
+/// offset it leads to.
+fn heal_start(side: &mut BezPath, offset: &BezPath, raw: bool) -> bool {
     if let (Some(PathEl::MoveTo(start)), Some(current)) = (
         offset.elements().first(),
         side.elements().last().and_then(|el| el.end_point()),
     ) {
         if current != *start {
-            side.line_to(*start);
+            let gap = current - *start;
+            if raw && math::hypot(gap.x, gap.y) <= SLIVER * (1.0 + start.to_vec2().hypot()) {
+                return false;
+            }
+            side.line(*start);
+            return true;
         }
+    }
+    false
+}
+
+/// kurbo's `offset_cubic` of `c` by `d`, into `out`, for any cubic.
+///
+/// kurbo's offset works from the curve's direction at its ends, and a cubic
+/// with a handle on its own end point has none there. For some such
+/// pieces what comes back is not a number: of the pieces from a place on
+/// one such cubic to its end, one in eighty, at any tolerance. A dash that
+/// ends where the curve does is such a piece, and its outline went out
+/// with those in it. So a handle that close to its end is first moved a
+/// hair off it, along the way the curve does leave: a thousand millionth
+/// of the curve's size, which moves the offset by as little.
+///
+/// Should the offset still not be finite, it is the straight line between
+/// its two ends, which are known from the curve's tangents there.
+pub(crate) fn offset_piece(c: CubicBez, d: f64, tolerance: f64, out: &mut BezPath) {
+    const HAIR: f64 = 1e-9;
+    let (tan0, tan1) = tangents(&PathSeg::Cubic(c));
+    let size = [c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0, c.p3 - c.p2]
+        .iter()
+        .fold(0.0, |m: f64, v| m.max(math::hypot(v.x, v.y)));
+    let mut eased = c;
+    let (h0, h1) = (math::hypot(tan0.x, tan0.y), math::hypot(tan1.x, tan1.y));
+    if size > 0.0 && h0 > 0.0 && h1 > 0.0 {
+        let hair = HAIR * size;
+        let (lead, trail) = (c.p1 - c.p0, c.p3 - c.p2);
+        if math::hypot(lead.x, lead.y) < hair {
+            eased.p1 = c.p0 + tan0 * (hair / h0);
+        }
+        if math::hypot(trail.x, trail.y) < hair {
+            eased.p2 = c.p3 - tan1 * (hair / h1);
+        }
+    }
+    offset_cubic(eased, d, tolerance, out);
+    let finite = |el: &PathEl| match *el {
+        PathEl::MoveTo(a) | PathEl::LineTo(a) => a.is_finite(),
+        PathEl::QuadTo(a, b) => a.is_finite() && b.is_finite(),
+        PathEl::CurveTo(a, b, c) => a.is_finite() && b.is_finite() && c.is_finite(),
+        PathEl::ClosePath => true,
+    };
+    if out.elements().is_empty() || !out.elements().iter().all(finite) {
+        out.truncate(0);
+        out.start_at(c.p0 + d * Band::unit_norm(tan0));
+        out.line(c.p3 + d * Band::unit_norm(tan1));
     }
 }
 
@@ -1425,9 +2144,9 @@ fn extend_reversed(out: &mut BezPath, elements: &[PathEl]) {
     for i in (1..elements.len()).rev() {
         let end = elements[i - 1].end_point().unwrap();
         match elements[i] {
-            PathEl::LineTo(_) => out.line_to(end),
-            PathEl::QuadTo(p1, _) => out.quad_to(p1, end),
-            PathEl::CurveTo(p1, p2, _) => out.curve_to(p2, p1, end),
+            PathEl::LineTo(_) => out.line(end),
+            PathEl::QuadTo(p1, _) => out.quad(p1, end),
+            PathEl::CurveTo(p1, p2, _) => out.curve(p2, p1, end),
             _ => unreachable!("reversed run contains only drawing elements"),
         }
     }
@@ -1440,12 +2159,215 @@ pub(crate) fn round_cap(out: &mut BezPath, tolerance: f64, center: Point, norm: 
     round_join(out, tolerance, center, norm, PI);
 }
 
+/// The arc about `center` from `center + from`, turning `sweep` radians
+/// the way [`rotate`] does.
+fn arc(out: &mut BezPath, tolerance: f64, center: Point, from: Vec2, sweep: f64) {
+    let a = Affine::new([from.x, from.y, -from.y, from.x, center.x, center.y]);
+    unit_arc(tolerance, 0.0, sweep, |p1, p2, p3| {
+        out.curve(a * p1, a * p2, a * p3);
+    });
+}
+
+/// `v` at unit length, or as it is if it has none.
+fn unit(v: Vec2) -> Vec2 {
+    let h = math::hypot(v.x, v.y);
+    if h > 0.0 { v * (1.0 / h) } else { v }
+}
+
+/// A round cap that has gone on into a miter, from the current point, on
+/// the band's edge to the left of `fwd`, round to `to` on its other edge.
+///
+/// The dash stops at `corner`, the band's own corner, facing `fwd`, where
+/// the band turns towards `sweep.away`. Its round end has kept going
+/// straight, `sweep.depth` past the corner, and the miter's far edge has
+/// cut off what reached past it: the outline follows the band's own edge
+/// on, then what is left of the half circle, then the miter's far edge
+/// back to where the next segment's edge starts. From there the cap about
+/// the corner takes it round to the band's other edge, as it does where
+/// the dash ends a little past the corner. At depth 0 that is the usual
+/// cap, and at `(w/2)·tan(θ/2)` the half circle has shrunk to the miter's
+/// tip and the miter is whole: a pill pushed into the corner until it
+/// fills the point.
+///
+/// Nothing here is outside the solid stroke, and nothing changes shape but
+/// by being cut off: the dash's end stays the round end it was.
+fn swept_cap(
+    out: &mut BezPath,
+    tolerance: f64,
+    corner: Point,
+    fwd: Vec2,
+    sweep: Sweep,
+    half: f64,
+    to: Point,
+) {
+    const NONE: f64 = 1e-9;
+    let cross = fwd.cross(sweep.away);
+    let sin = math::abs(cross);
+    let theta = math::atan2(sin, fwd.dot(sweep.away));
+    // From the cap's center to where it starts, on the left of `fwd`:
+    // `rotate` turns that towards `fwd`.
+    let from = half * Vec2::new(fwd.y, -fwd.x);
+    let center = corner + sweep.depth * fwd;
+    // How much of the half circle the far edge leaves on the miter's side:
+    // the whole of the join's arc at depth 0, none once the tip is in.
+    let reach = math::acos((1.0 - sweep.depth * sin / half).clamp(-1.0, 1.0));
+    let left = (theta - reach).clamp(0.0, theta);
+    if cross > 0.0 {
+        // The miter is on the side the cap starts on.
+        out.line(center + from);
+        if left > NONE {
+            arc(out, tolerance, center, from, left);
+        }
+        let next = rotate(from, theta);
+        out.line(corner + next);
+        if PI - theta > NONE {
+            arc(out, tolerance, corner, next, PI - theta);
+        }
+        // End exactly on the band's other edge.
+        match out.elements_mut().last_mut() {
+            Some(PathEl::CurveTo(_, _, end)) if PI - theta > NONE => *end = to,
+            _ => out.line(to),
+        }
+    } else {
+        if PI - theta > NONE {
+            arc(out, tolerance, corner, from, PI - theta);
+        }
+        if left > NONE {
+            let on = rotate(from, PI - left);
+            out.line(center + on);
+            arc(out, tolerance, center, on, left);
+            if let Some(PathEl::CurveTo(_, _, end)) = out.elements_mut().last_mut() {
+                *end = center - from;
+            }
+        } else {
+            out.line(center - from);
+        }
+        out.line(to);
+    }
+}
+
+/// [`round_cap`], kept behind the line through `chord` where it has one.
+fn round_cap_behind(
+    out: &mut BezPath,
+    tolerance: f64,
+    center: Point,
+    norm: Vec2,
+    chord: Option<(Point, Point)>,
+) {
+    if !half_circle_behind(out, tolerance, center, norm, 1.0, chord) {
+        round_cap(out, tolerance, center, norm);
+    }
+}
+
+/// The outer edge of the bevel at a corner with vertex `v`, where the path
+/// arrives along `t_in` and leaves along `t_out`: from the incoming
+/// segment's side to the outgoing one's. `None` unless the band has a join
+/// there and it is a bevel, or a miter past its limit.
+pub(crate) fn bevel_chord(
+    v: Point,
+    t_in: Vec2,
+    t_out: Vec2,
+    p: &BandParams<'_>,
+) -> Option<(Point, Point)> {
+    let cross = t_in.cross(t_out);
+    let dot = t_in.dot(t_out);
+    let hypot = math::hypot(cross, dot);
+    if cross == 0.0 || (dot > 0.0 && math::abs(cross) < hypot * p.join_thresh) {
+        return None;
+    }
+    let miter_ok = 2.0 * hypot < (hypot + dot) * p.miter_limit * p.miter_limit;
+    if p.join == Join::Round || (p.join == Join::Miter && miter_ok) {
+        return None;
+    }
+    // The join lies on the left of a turn to the right, as far out as the
+    // band reaches on that side.
+    let d = if cross > 0.0 { -p.d_left } else { p.d_right };
+    let (h_in, h_out) = (t_in.hypot(), t_out.hypot());
+    if d == 0.0 || h_in == 0.0 || h_out == 0.0 {
+        return None;
+    }
+    Some((
+        v + t_in.turn_90() * (d / h_in),
+        v + t_out.turn_90() * (d / h_out),
+    ))
+}
+
+/// The half circle about `center` from `center + from` to `center − from`,
+/// turning the way `sign` says ([`rotate`]'s way for `1`), kept behind the
+/// line through `chord`. Draws nothing and returns `false` when the line
+/// does not cut it, so the caller draws its usual cap.
+///
+/// `chord` is the outer edge of a bevel join the cap faces. The band stops
+/// at that edge, and a cap about a point within half a width of the corner
+/// would reach past it. The part of the half circle beyond the line is
+/// outside the stroke and nothing else: both segments' strips lie behind
+/// the line. So the cap goes straight along the line there, and as the
+/// dash's edge passes the vertex the cap turns into the bevel without a
+/// step.
+fn half_circle_behind(
+    out: &mut BezPath,
+    tolerance: f64,
+    center: Point,
+    from: Vec2,
+    sign: f64,
+    chord: Option<(Point, Point)>,
+) -> bool {
+    let norm = from;
+    let r = math::hypot(norm.x, norm.y);
+    let cut = chord.and_then(|(a, b)| {
+        let along = b - a;
+        let len = math::hypot(along.x, along.y);
+        if len == 0.0 || r == 0.0 {
+            return None;
+        }
+        // The line's unit normal, away from the cap's center, and how far
+        // the center lies behind the line.
+        let mut n = along.turn_90() * (1.0 / len);
+        let mut behind = (a - center).dot(n);
+        if behind < 0.0 {
+            n = -n;
+            behind = -behind;
+        }
+        if behind >= r {
+            return None;
+        }
+        // The cap is `center + rotate(norm, sign·t)` for `t` from 0 to π.
+        // It is past the line for `t` within `reach` of `facing`.
+        let facing = math::atan2(sign * norm.cross(n), norm.dot(n));
+        let reach = math::acos(behind / r);
+        let (lo, hi) = ((facing - reach).max(0.0), (facing + reach).min(PI));
+        (hi - lo > 1e-9).then_some((lo, hi))
+    });
+    let Some((lo, hi)) = cut else {
+        return false;
+    };
+    if lo > 0.0 {
+        arc(out, tolerance, center, norm, sign * lo);
+    }
+    out.line(center + rotate(norm, sign * hi));
+    if hi < PI {
+        arc(
+            out,
+            tolerance,
+            center,
+            rotate(norm, sign * hi),
+            sign * (PI - hi),
+        );
+    }
+    // End where the plain cap does, on the band's other edge.
+    match out.elements_mut().last_mut() {
+        Some(PathEl::CurveTo(_, _, end)) if hi < PI => *end = center - norm,
+        _ => out.line(center - norm),
+    }
+    true
+}
+
 /// Arc on the left boundary from the previous normal to `norm`, sweeping
 /// `angle` around `center`. Ported from kurbo.
 fn round_join(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, angle: f64) {
     let a = Affine::new([norm.x, norm.y, -norm.y, norm.x, center.x, center.y]);
     unit_arc(tolerance, PI - angle, angle, |p1, p2, p3| {
-        out.curve_to(a * p1, a * p2, a * p3);
+        out.curve(a * p1, a * p2, a * p3);
     });
 }
 
@@ -1453,7 +2375,7 @@ fn round_join(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, angl
 fn round_join_rev(out: &mut BezPath, tolerance: f64, center: Point, norm: Vec2, angle: f64) {
     let a = Affine::new([norm.x, norm.y, norm.y, -norm.x, center.x, center.y]);
     unit_arc(tolerance, PI - angle, angle, |p1, p2, p3| {
-        out.curve_to(a * p1, a * p2, a * p3);
+        out.curve(a * p1, a * p2, a * p3);
     });
 }
 
@@ -1483,18 +2405,85 @@ fn unit_arc(tolerance: f64, start: f64, sweep: f64, mut curve: impl FnMut(Point,
 /// Square cap. Same `norm` convention as [`round_cap`].
 pub(crate) fn square_cap(out: &mut BezPath, close: bool, center: Point, norm: Vec2) {
     let a = Affine::new([norm.x, norm.y, -norm.y, norm.x, center.x, center.y]);
-    out.line_to(a * Point::new(1.0, 1.0));
-    out.line_to(a * Point::new(-1.0, 1.0));
+    out.line(a * Point::new(1.0, 1.0));
+    out.line(a * Point::new(-1.0, 1.0));
     if close {
-        out.close_path();
+        out.close();
     } else {
-        out.line_to(a * Point::new(-1.0, 0.0));
+        out.line(a * Point::new(-1.0, 0.0));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offset of a piece of a cubic whose last handle is on its end
+    /// point is finite. kurbo's own offset of these pieces is not: the
+    /// ones here are those it failed on of 1,200 tried.
+    #[test]
+    fn offset_piece_is_finite_without_end_speed() {
+        let c = CubicBez::new(
+            (0.5105915448728071, 65.27456220750506),
+            (143.8373962228369, 68.5633180460719),
+            (138.39014508343277, 91.68458184689527),
+            (138.39014508343277, 91.68458184689527),
+        );
+        let mut out = BezPath::new();
+        for (t0, d) in [(0.265, 30.0), (0.315, 4.0), (0.345, 150.0), (0.355, 150.0)] {
+            let piece = c.subsegment(t0..1.0);
+            for tolerance in [1.0, 0.1, 0.01] {
+                out.truncate(0);
+                offset_piece(piece, d, tolerance, &mut out);
+                assert!(out.elements().len() >= 2, "piece from {t0} by {d}");
+                for el in out.elements() {
+                    let ok = match *el {
+                        PathEl::MoveTo(a) | PathEl::LineTo(a) => a.is_finite(),
+                        PathEl::QuadTo(a, b) => a.is_finite() && b.is_finite(),
+                        PathEl::CurveTo(a, b, c) => a.is_finite() && b.is_finite() && c.is_finite(),
+                        PathEl::ClosePath => true,
+                    };
+                    assert!(
+                        ok,
+                        "piece from {t0} by {d} at tolerance {tolerance}: {el:?}"
+                    );
+                }
+            }
+        }
+        // The same the other way round: the first handle on the start.
+        let back = CubicBez::new(c.p3, c.p2, c.p1, c.p0);
+        for (t0, d) in [(0.265, -30.0), (0.345, -150.0)] {
+            out.truncate(0);
+            offset_piece(back.subsegment(0.0..1.0 - t0), d, 0.25, &mut out);
+            assert!(
+                out.elements()
+                    .iter()
+                    .all(|el| el.end_point().is_none_or(|p| p.is_finite()))
+            );
+        }
+    }
+
+    /// An arc offset towards its centre by its own radius has collapsed.
+    /// Offset by a little less, or the other way, it has not.
+    #[test]
+    fn an_arc_offset_by_its_radius_collapses() {
+        // A quarter circle of radius 8 about the origin, as one cubic. Its
+        // normal points at the centre.
+        let k = 8.0 * 0.552_284_749_8;
+        let arc = CubicBez::new((8.0, 0.0), (8.0, k), (k, 8.0), (0.0, 8.0));
+        let eps = COLLAPSE * 0.25;
+        let end = collapsed_offset(&arc, 8.0, eps).expect("offset by the radius");
+        assert!(end.to_vec2().hypot() < eps, "ends at {end:?}");
+        assert!(collapsed_offset(&arc, 8.0 * 1.001, eps).is_some());
+        assert_eq!(collapsed_offset(&arc, 7.5, eps), None);
+        assert_eq!(collapsed_offset(&arc, -8.0, eps), None);
+        // A long curve cannot collapse, whatever the distance.
+        let long = CubicBez::new((0.0, 0.0), (30.0, 5.0), (60.0, 5.0), (90.0, 0.0));
+        assert_eq!(collapsed_offset(&long, 8.0, eps), None);
+        // An end without a direction settles nothing.
+        let stalled = CubicBez::new((8.0, 0.0), (8.0, 0.0), (k, 8.0), (0.0, 8.0));
+        assert_eq!(collapsed_offset(&stalled, 8.0, eps), None);
+    }
 
     /// Through `std`, the ported arc is kurbo's `Arc` to the bit.
     #[cfg(not(feature = "libm"))]

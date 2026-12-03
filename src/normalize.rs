@@ -12,6 +12,7 @@
 
 use kurbo::{BezPath, CubicBez, Line, PathEl, PathSeg, Point, QuadBez};
 
+use crate::expand::Draw;
 use crate::math;
 
 /// Collect `elements` into `out` (reusing its allocation), canonicalizing
@@ -40,7 +41,7 @@ pub(crate) fn collect_canonical(elements: impl Iterator<Item = PathEl>, out: &mu
     for el in elements {
         match el {
             PathEl::MoveTo(p) => {
-                out.move_to(p);
+                out.start_at(p);
                 start = p;
                 last = p;
                 seen_moveto = true;
@@ -55,9 +56,9 @@ pub(crate) fn collect_canonical(elements: impl Iterator<Item = PathEl>, out: &mu
                     // `Z Z`: the second close applies to the implicit new
                     // subpath at the close point — a zero-length closed
                     // subpath, materialized explicitly.
-                    out.move_to(start);
+                    out.start_at(start);
                 }
-                out.close_path();
+                out.close();
                 last = start;
                 after_close = true;
             }
@@ -66,14 +67,14 @@ pub(crate) fn collect_canonical(elements: impl Iterator<Item = PathEl>, out: &mu
                     // Leading drawing element: kurbo treats it as a MoveTo to
                     // its end point (the segment itself would be degenerate).
                     let p = el.end_point().unwrap_or(Point::ORIGIN);
-                    out.move_to(p);
+                    out.start_at(p);
                     start = p;
                     last = p;
                     seen_moveto = true;
                     continue;
                 }
                 if after_close {
-                    out.move_to(start);
+                    out.start_at(start);
                     last = start;
                     after_close = false;
                 }
@@ -90,7 +91,7 @@ pub(crate) fn collect_canonical(elements: impl Iterator<Item = PathEl>, out: &mu
                 if degenerate {
                     continue;
                 }
-                out.push(el);
+                out.put(el);
                 last = el.end_point().unwrap_or(last);
             }
         }

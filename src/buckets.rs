@@ -92,9 +92,9 @@ impl Bands {
 }
 
 /// Item ids listed per band, with all bands in one allocation. Band `k` is
-/// `entries[starts[k]..starts[k + 1]]`, in ascending id order until a
-/// caller reorders it. A default `Buckets` lists nothing, so every band
-/// reads as empty until it is built.
+/// `entries[starts[k]..starts[k + 1]]`, in ascending id order, or in the
+/// order [`Buckets::rebuild_in_order`] was given. A default `Buckets`
+/// lists nothing, so every band reads as empty until it is built.
 #[derive(Default, Debug)]
 pub(crate) struct Buckets {
     starts: Vec<usize>,
@@ -123,10 +123,27 @@ impl Buckets {
         items: usize,
         bands_of: impl Fn(usize) -> RangeInclusive<usize>,
     ) {
+        self.rebuild_in_order(n, 0..items, bands_of);
+    }
+
+    /// [`Buckets::rebuild_by_bands`] for the items `order` gives, each
+    /// band listing its items in the order they come in.
+    ///
+    /// An index that wants every band in order of some key sorts the items
+    /// by it once and lists them so. Sorting each band after it was filled
+    /// sorted an item again in every band it spans: a fifth of building an
+    /// index over a plate with 64 holes, and a quarter of all the work on
+    /// a braid of a thousand lines.
+    pub(crate) fn rebuild_in_order(
+        &mut self,
+        n: usize,
+        order: impl Iterator<Item = usize> + Clone,
+        bands_of: impl Fn(usize) -> RangeInclusive<usize>,
+    ) {
         let starts = &mut self.starts;
         starts.clear();
         starts.resize(n + 1, 0);
-        for i in 0..items {
+        for i in order.clone() {
             for k in bands_of(i) {
                 starts[k + 1] += 1;
             }
@@ -139,7 +156,7 @@ impl Buckets {
         // Each band's start serves as its fill cursor and ends up at the
         // band's end, which is where the next band starts. Shifting the
         // cursors up by one place restores the starts.
-        for i in 0..items {
+        for i in order {
             for k in bands_of(i) {
                 self.entries[starts[k]] = i as u32;
                 starts[k] += 1;
@@ -160,11 +177,6 @@ impl Buckets {
             (Some(&from), Some(&to)) => &self.entries[from..to],
             _ => &[],
         }
-    }
-
-    /// The ids listed in band `k`, to reorder.
-    pub(crate) fn get_mut(&mut self, k: usize) -> &mut [u32] {
-        &mut self.entries[self.starts[k]..self.starts[k + 1]]
     }
 
     /// The position in [`Buckets::entries`] where band `k` begins, for

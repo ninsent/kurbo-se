@@ -39,7 +39,7 @@ let outline = stroke_aligned(shape, &style, 0.1);
 | `join` | `kurbo::Join` (Miter/Bevel/Round) | reused, not redefined |
 | `miter_angle` | `0..=180` degrees | corner angle at or below which miters bevel; `limit = 1/sin(angle/2)`; conversions are exported |
 | `start_cap`/`end_cap` | `kurbo::Cap` (Butt/Round/Square) | independent per end, open subpaths |
-| `dash.pattern` | arbitrary `&[f64]` | even indices are dashes, odd are gaps; odd-length lists read doubled (SVG); unusable patterns render solid instead of panicking |
+| `dash.pattern` | arbitrary `&[f64]` | even indices are dashes, odd are gaps; odd-length lists read doubled (SVG); unusable patterns render solid instead of panicking, and so does one that would cut the path into more than `MAX_DASHES` (100,000) dashes |
 | `dash.offset` | any finite `f64` | normalized like `stroke-dashoffset`; animating it is a supported use case |
 | `dash.cap` | `kurbo::Cap` | for dash-created edges; true endpoints keep the start/end caps; zero-length dashes render as dots (Round/Square) |
 | `tolerance` | `f64` | applied everywhere, including join and cap arcs; `0.25` suits display |
@@ -100,11 +100,30 @@ Width profiles are out of scope.
   itself, as for an outside stroke at a convex corner, that point is the
   vertex: the dash's end on the path waits there while the cut turns, then
   catches up. The dash is always exactly a stretch of the solid stroke, so
-  no gaps open and nothing leans out. Square caps extend the dash along the
-  stroke, and round caps turn with the cut. At needle-sharp corners, where
-  the inner edges meet more than one and a half widths from the vertex, a
-  dash stays the independent run, as does any dash with both edges outside
-  every corner's window. Square dots turn with the path through a corner.
+  no gaps open and nothing leans out. A round cap on a turning cut is the
+  half circle about the stroke's middle, turned with the cut, though a
+  round end mostly turns no cut (see below). At needle-sharp corners,
+  where the inner edges meet more than one and a half widths from the
+  vertex, a dash stays the independent run, as does any dash with both
+  edges outside every corner's window.
+  Square dots turn with the path through a corner.
+- Square dash caps are the stroke's own extension: a dash with square
+  caps is the dash half a width longer at each end, butt. On a straight
+  stretch that is the usual square cap. On a curve and round a corner the
+  cap follows the stroke, where SVG's sticks straight out. Past the end of
+  an open path it carries on straight. Zero-length dashes stay squares.
+- Round dash caps: on a centered stroke the dash turns no cut at round
+  joins and bevels, and its round ends follow the path through the
+  corner. A cap within reach of a bevel stops at the bevel's edge. At a
+  miter a round end goes into the corner: it keeps its shape and goes
+  straight on, the miter's far edge cuts off what reaches past it until
+  only the corner's point is left, and then the end comes out along the
+  next segment, round again. The miter is whole for as long as a dash is
+  on it. A one-sided stroke does the same where it lies on the outside
+  of the turn, and on the inside of a turn between straight segments,
+  where the point it fills is the path's own corner, whatever the join.
+  At its other corners a one-sided round end pivots, with the half
+  circle on the cut. The dash never reaches outside the solid stroke.
 - Exact shared boundary: for one-sided strokes the boundary at distance 0
   is the source path, element for element.
 
@@ -115,19 +134,19 @@ release):
 
 | Case | time |
 |---|---|
-| 10-point star (lines), inside, solid | 8.8 µs |
-| circle (62 segs), center, solid | 47 µs (kurbo's native stroker: 12.8 µs) |
-| circle (62 segs), inside, solid | 30 µs |
-| circle, inside, dashed + round dash caps | 48 µs |
-| donut (124 segs, hole), inside, solid | 84 µs |
-| 40-cubic wavy path, inside, solid | 99 µs |
-| 40-cubic wavy path, inside, dashed | 134 µs |
-| 750-tooth gear, inside, width 8 | 5.9 ms (round joins: 10.5 ms) |
-| circle drawn as 4,000 tiny lines, inside, width 4 | 0.68 ms |
-| raw freehand trace (2,000 points), inside, width 3 | 125 µs |
-| organic blob (800 cubics), inside, width 8 | 323 µs |
-| plate with 64 round holes, inside, width 4 | 650 µs |
-| braid crossing itself 161 times (998 lines), outside, width 6 | 10.6 ms |
+| 10-point star (lines), inside, solid | 2.8 µs |
+| circle (62 segs), center, solid | 26 µs (kurbo's native stroker: 12.4 µs) |
+| circle (62 segs), inside, solid | 16 µs |
+| circle, inside, dashed + round dash caps | 35 µs (29 µs with a reused context) |
+| donut (124 segs, hole), inside, solid | 41 µs |
+| 40-cubic wavy path, inside, solid | 68 µs |
+| 40-cubic wavy path, inside, dashed | 69 µs |
+| 750-tooth gear, inside, width 8 | 5.4 ms (round joins: 8.9 ms) |
+| circle drawn as 4,000 tiny lines, inside, width 4 | 0.57 ms |
+| raw freehand trace (2,000 points), inside, width 3 | 91 µs |
+| organic blob (800 cubics), inside, width 8 | 189 µs |
+| plate with 64 round holes, inside, width 4 | 448 µs |
+| braid crossing itself 161 times (998 lines), outside, width 6 | 3.3 ms |
 
 Run-to-run variation on a laptop is about 5%, so treat these as
 magnitudes rather than exact figures. `cargo bench --bench workloads`
@@ -137,16 +156,27 @@ Solid centered strokes on closed contours use the same set construction as
 one-sided ones; that is what keeps an over-wide circle solid. Centered
 strokes on open subpaths and all dashed centered strokes keep the direct
 band at kurbo-stroker cost. One-sided strokes pay for the region
-construction, but when the raw offsets have no intersections — every
-smooth contour at moderate width — a fast path classifies each offset loop
-whole and skips the cut/prune/stitch machinery. Polylines, the common UI
-case, stay in single-digit microseconds. Degenerate widths (an offset
-collapsing to a point at `w = r`, two offsets coinciding at half a ring's
-thickness) are guarded. Most stay near a millisecond; a rounded rectangle
-whose corners collapse takes 10–15 ms. Dashed one-sided strokes also mask
+construction, but most outlines take a short way through it. The offsets
+are cut at their inner corners where they cross, and when nothing else
+crosses them — most outlines at ordinary widths — each offset loop is
+settled whole against the contours themselves: no index, no cutting,
+pruning or stitching. Contours too far apart to reach each other are
+built apart. A rectangle takes 1.4 µs, a rounded rectangle 2.5, and 200
+small shapes in a batch 0.51 ms, and the cost grows in step with the
+number of corners: 0.2 µs each, for 250 or for 16,000. Degenerate widths
+(an offset collapsing to a point at `w = r`, two offsets coinciding at
+half a ring's thickness) are guarded, and cost tens of microseconds at
+most. A rounded rectangle stroked by its corner radius, where every
+corner's offset collapses, takes 3 µs. Dashed one-sided strokes also mask
 each dash against the fill; the mask short-circuits wherever the band
 leaves the fill by less than `tolerance`, so the usual cost is a per-dash
-scan, not a Boolean.
+scan, not a Boolean. Dashes are cut by the crate's own dasher, which
+measures each curve once and then places every dash edge on it exactly:
+on curves that is several times faster than `kurbo::dash`, and on
+polylines it gives `kurbo::dash`'s dashes to the bit. A dash on a straight
+stretch costs about 50 ns. One with an edge beside a corner is cut to
+pivot round it, for about 0.4 µs more: a chart line of 1,000 points whose
+dashes mostly end beside a corner takes 145 µs.
 
 Re-expanding per frame (an animated `dash.offset`, for example) is the
 supported model; there is no caching layer to manage. Use
@@ -154,7 +184,11 @@ supported model; there is no caching layer to manage. Use
 own `StrokeCtx`. It keeps the expansion buffers and the working storage of
 the region construction and the dash mask, so animated and batched
 strokes allocate little: 200 small shapes stroke 18% faster through one
-context than through a new one each.
+context than through a new one each. From one stroke of a path to the
+next it also keeps what does not depend on the dash offset: the flattened
+fill, the measures of the path's curves, and the fitted offsets of its
+long gentle curves. The outline is the same through a kept context as
+through a new one.
 
 ## Renderer integration
 
@@ -214,6 +248,9 @@ the license and, gratefully, the design.
   less than `tolerance` is left alone. On any convex curve every cap pokes
   out by a fraction of the local sagitta. A finer tolerance tightens the
   mask.
+- Dashes much shorter than the stroke is wide, on tightly curved paths,
+  can still flicker at corners as the offset moves: both edges of such a
+  dash turn through the same corner at once.
 - Dash phase restarts at each subpath (kurbo `stroke_with` semantics);
   browsers continue it across subpaths.
 - Coordinate magnitude: this pipeline squares coordinates throughout, so a

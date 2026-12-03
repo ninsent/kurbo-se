@@ -326,6 +326,56 @@ fn degenerate_widths_stay_bounded() {
     );
 }
 
+/// A rounded rectangle stroked inside by its corner radius, or centered at
+/// twice that. Each corner's inward offset collapses to a point, while the
+/// loop it belongs to does not, so the whole-loop saturation above never
+/// sees it. The offset of a cubic arc by its own radius is a speck with
+/// cusps all along it. Fitted as it stands it came out as hundreds of
+/// pieces a corner, which were then cut against one another: 1,238
+/// elements for this rectangle, in 2.9 ms against 5 µs beside that width.
+#[test]
+fn rounded_rect_at_its_corner_radius_stays_small() {
+    let r = 8.0;
+    let path = Rect::new(0.0, 0.0, 120.0, 40.0)
+        .to_rounded_rect(r)
+        .to_path(1e-6);
+    for f in [0.999, 0.9999, 1.0, 1.0001, 1.001] {
+        for (align, scale) in [
+            (StrokeAlignment::Inside, 1.0),
+            (StrokeAlignment::Center, 2.0),
+        ] {
+            let style = StrokeStyle::new(r * f * scale).with_alignment(align);
+            let out = stroke_aligned(&path, &style, 0.25);
+            let label = format!("{align:?} at {f} of the radius");
+            assert!(out.is_finite(), "{label}");
+            assert!(
+                out.elements().len() < 80,
+                "{label}: collapsed corners leaked {} elements",
+                out.elements().len()
+            );
+            // The band reaches a radius in from every edge and corner, and
+            // no further.
+            for (p, painted) in [
+                ((60.0, 4.0), true),
+                ((4.0, 20.0), true),
+                ((116.0, 20.0), true),
+                ((4.0, 4.0), true),
+                ((7.0, 7.0), true),
+                ((113.0, 33.0), true),
+                ((60.0, 20.0), false),
+                ((9.5, 9.5), false),
+                ((110.5, 30.5), false),
+            ] {
+                assert_eq!(
+                    out.winding(p.into()) != 0,
+                    painted,
+                    "{label}: wrong at {p:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The sandbox "Multi-subpath mixed" gallery shape: an open polyline above
 /// a rect and a reversed circle.
 fn mixed_shape() -> BezPath {
@@ -602,4 +652,196 @@ fn figure_eight_now_correct() {
         let p2: Point = probe.into();
         assert!(out.winding(p2) != 0, "lobe not hugged at {p2:?}");
     }
+}
+
+/// A square dash cap does not go round and round a loop shorter than
+/// itself.
+///
+/// A dash's square cap is the dash carried on half a width along the path.
+/// Round a closed subpath that followed the path past its start and on,
+/// once for every length of the loop: a loop a thousandth of a unit long
+/// under a stroke 4 wide was gone round 2,000 times, each turn a piece of
+/// the dash's outline, and a speck a billionth long under a stroke 60 wide
+/// thirty thousand million times, which no machine has the memory for. A
+/// random stress run took one down that way (2026-12). The two caps now
+/// share what the dash leaves of the loop, so the dash covers it once at
+/// most.
+///
+/// The loops here are long enough that the old code only made thousands of
+/// pieces of them, which is slow to nothing but this count.
+#[test]
+fn square_dash_caps_go_once_round_a_tiny_loop() {
+    let mut speck = BezPath::new();
+    speck.move_to((27.0, 176.0));
+    speck.line_to((27.0003, 176.0007));
+    speck.close_path();
+    let mut triangle = BezPath::new();
+    triangle.move_to((50.0, 50.0));
+    triangle.line_to((50.001, 50.0));
+    triangle.line_to((50.0, 50.001));
+    triangle.close_path();
+    for (name, path) in [("speck", &speck), ("triangle", &triangle)] {
+        for alignment in [
+            StrokeAlignment::Center,
+            StrokeAlignment::Inside,
+            StrokeAlignment::Outside,
+        ] {
+            for join in [kurbo::Join::Miter, kurbo::Join::Round, kurbo::Join::Bevel] {
+                let style = StrokeStyle::new(4.0)
+                    .with_alignment(alignment)
+                    .with_join(join)
+                    .with_dash(
+                        kurbo_se::DashStyle::from_pattern([3.0, 0.5])
+                            .with_offset(1.375)
+                            .with_cap(kurbo::Cap::Square),
+                    );
+                let out = stroke_aligned(path, &style, 0.1);
+                let n = out.elements().len();
+                assert!(
+                    n < 300,
+                    "{name}, {alignment:?}, {join:?}: {n} elements for a dash on a loop \
+                     a thousandth of a unit long"
+                );
+                let bb = out.bounding_box();
+                assert!(
+                    n == 0 || bb.width().max(bb.height()) < 40.0,
+                    "{name}, {alignment:?}, {join:?}: the dash reaches {bb:?}"
+                );
+            }
+        }
+    }
+}
+
+fn all_finite(out: &BezPath) -> bool {
+    out.elements().iter().all(|el| match *el {
+        kurbo::PathEl::MoveTo(a) | kurbo::PathEl::LineTo(a) => a.is_finite(),
+        kurbo::PathEl::QuadTo(a, b) => a.is_finite() && b.is_finite(),
+        kurbo::PathEl::CurveTo(a, b, c) => a.is_finite() && b.is_finite() && c.is_finite(),
+        kurbo::PathEl::ClosePath => true,
+    })
+}
+
+/// A dash under a stroke far wider than the path's features is stroked
+/// without a panic.
+///
+/// Both edges of such a dash can lie in corners' windows while the band's
+/// inner boundary, folded over itself, is a few points long. Cutting the
+/// end edge back then took the start edge's window with it, and the start
+/// edge's cut indexed the boundary past its end: `range end index 4 out of
+/// range for slice of length 3`. 0.2.2 did the same on three of the four
+/// cases a random run found (2026-12). This is one of those.
+#[test]
+fn a_dash_under_a_stroke_wider_than_the_path_does_not_panic() {
+    let path = BezPath::from_svg(
+        "M199.53621077442514,119.02357631277074 L69.42658500409267,185.65407428536923 \
+         Q130.83272661167052,174.71152295421294 88.65728716271997,108.98243675835045 \
+         L51.361610567265004,26.552066845918198 L88.65728716271997,108.98243675835045 \
+         L88.65728716271997,108.98243675835045 L88.65728716301997,108.98243675905044 \
+         L88.65728716301997,108.98243675905044 Z",
+    )
+    .unwrap();
+    let style = StrokeStyle::new(300.0)
+        .with_join(kurbo::Join::Bevel)
+        .with_end_cap(kurbo::Cap::Square)
+        .with_dash(kurbo_se::DashStyle::from_pattern([0.5, 10.0]).with_cap(kurbo::Cap::Square));
+    let out = stroke_aligned(&path, &style, 0.25);
+    assert!(all_finite(&out));
+}
+
+/// A dash that ends where a curve does comes out finite when the curve's
+/// last handle is on its end point.
+///
+/// Such a curve has no speed at its end, and kurbo's offset of a piece of
+/// it up to that end is sometimes not a number: one piece in eighty of the
+/// cubic here, on the inside of its bend. The dash's outline went out with
+/// `NaN` in it, in 0.2.2 as well for other pieces (random run, 2026-12).
+#[test]
+fn a_dash_ending_on_a_curve_without_end_speed_is_finite() {
+    let path = BezPath::from_svg(
+        "M103.21892966697075,16.23560542298117 \
+         C164.76552001212414,39.53032059998703 92.72937254103527,71.30479941130386 \
+         107.07367265733711,89.77422437037654 L125,150 L138.39014508343277,91.68458184689527 \
+         L0.5105915448728071,65.27456220750506 \
+         C143.8373962228369,68.5633180460719 138.39014508343277,91.68458184689527 \
+         138.39014508343277,91.68458184689527",
+    )
+    .unwrap();
+    let base = StrokeStyle::new(60.0)
+        .with_miter_angle(1.0)
+        .with_start_cap(kurbo::Cap::Round);
+    // Every place a dash can end on the last curve.
+    for k in 0..200 {
+        let style = base.clone().with_dash(
+            kurbo_se::DashStyle::from_pattern([100.0, 0.0]).with_offset(0.5 * f64::from(k)),
+        );
+        let out = stroke_aligned(&path, &style, 1.0);
+        assert!(all_finite(&out), "offset {}", 0.5 * f64::from(k));
+    }
+    // And the solid stroke, on either side.
+    for alignment in [
+        StrokeAlignment::Center,
+        StrokeAlignment::Inside,
+        StrokeAlignment::Outside,
+    ] {
+        let out = stroke_aligned(&path, &base.clone().with_alignment(alignment), 0.25);
+        assert!(all_finite(&out), "{alignment:?}");
+    }
+}
+
+/// A pattern far too short for its path renders solid.
+///
+/// Nothing bounded the number of dashes before 0.3.0. Each pattern here
+/// asks for hundreds of millions of them, and the stroker went on cutting
+/// until the memory ran out, in 0.2.2 as well. A stroke that would have
+/// more than [`kurbo_se::MAX_DASHES`] is now the solid stroke, to the bit,
+/// whatever its dash caps and offset.
+#[test]
+fn a_pattern_asking_for_too_many_dashes_renders_solid() {
+    let mut open = BezPath::new();
+    open.move_to((0.0, 0.0));
+    open.line_to((600.0, 0.0));
+    open.quad_to((700.0, 100.0), (600.0, 300.0));
+    let mut two = Rect::new(0.0, 0.0, 300.0, 200.0).to_path(0.1);
+    two.extend(Circle::new((500.0, 100.0), 80.0).to_path(0.01));
+    for path in [&open, &two] {
+        for alignment in [
+            StrokeAlignment::Center,
+            StrokeAlignment::Inside,
+            StrokeAlignment::Outside,
+        ] {
+            let solid = StrokeStyle::new(8.0).with_alignment(alignment);
+            let want = stroke_aligned(path, &solid, 0.25);
+            for pattern in [&[1e-6, 1e-6][..], &[0.0, 1e-6], &[1e-6], &[5e-324, 0.0]] {
+                for cap in [kurbo::Cap::Butt, kurbo::Cap::Round, kurbo::Cap::Square] {
+                    let dash = kurbo_se::DashStyle::from_pattern(pattern.iter().copied())
+                        .with_cap(cap)
+                        .with_offset(3.7);
+                    let out = stroke_aligned(path, &solid.clone().with_dash(dash), 0.25);
+                    assert_eq!(out, want, "{alignment:?} {pattern:?} {cap:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The ceiling is where it says: a little under it a line is cut into all
+/// its dashes, a little over it is one solid stroke.
+#[test]
+fn a_stroke_is_dashed_up_to_the_ceiling() {
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((1000.0, 0.0));
+    let pieces = |dashes: usize| {
+        let pitch = 1000.0 / dashes as f64;
+        let style =
+            StrokeStyle::new(2.0).with_dash(kurbo_se::DashStyle::new(0.5 * pitch, 0.5 * pitch));
+        stroke_aligned(&line, &style, 0.25)
+            .elements()
+            .iter()
+            .filter(|el| matches!(el, kurbo::PathEl::MoveTo(_)))
+            .count()
+    };
+    let under = kurbo_se::MAX_DASHES / 10 * 9;
+    assert!(pieces(under).abs_diff(under) <= 1, "{}", pieces(under));
+    assert_eq!(pieces(kurbo_se::MAX_DASHES / 10 * 11), 1);
 }

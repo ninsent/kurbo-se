@@ -48,6 +48,7 @@ pub(crate) fn resolve(
     closed: bool,
     whole: &Fill<'_>,
     probe_scale: f64,
+    lone: bool,
 ) -> Resolved {
     // The fill probe is only needed for closed one-sided bands.
     let wants_one_sided = matches!(side_override, Some(StrokeSide::Left | StrokeSide::Right))
@@ -57,7 +58,11 @@ pub(crate) fn resolve(
                 StrokeAlignment::Inside | StrokeAlignment::Outside
             ));
     let fill = if closed && wants_one_sided {
-        Some(fill_side(subpath, whole, probe_scale))
+        Some(if lone {
+            own_disk(subpath)
+        } else {
+            fill_side(subpath, whole, probe_scale)
+        })
     } else {
         None
     };
@@ -100,6 +105,7 @@ pub(crate) fn resolve_side(
         closed,
         whole,
         probe_scale,
+        false,
     )
     .side
 }
@@ -111,6 +117,17 @@ impl StrokeSide {
             StrokeSide::Right => StrokeSide::Left,
             StrokeSide::Center => StrokeSide::Center,
         }
+    }
+}
+
+/// The side of a closed subpath that its own disk lies on, by the sign of
+/// its area. Where the subpath is the whole path and does not cross
+/// itself, that disk is the fill, and nothing needs probing.
+pub(crate) fn own_disk(subpath: &[PathEl]) -> StrokeSide {
+    if subpath.area() >= 0.0 {
+        StrokeSide::Right
+    } else {
+        StrokeSide::Left
     }
 }
 
@@ -429,6 +446,14 @@ fn segment_winding(seg: &PathSeg, p: Point) -> i32 {
     let bounds = crate::clip::control_box(seg);
     if p.y < bounds.y0 || p.y > bounds.y1 || p.x < bounds.x0 {
         return 0;
+    }
+    // With the whole segment to the left of `p`, each monotonic piece
+    // below counts by its ends alone: one way if it starts at or above
+    // the ray and ends below it, the other way round for the reverse. The
+    // pieces' counts then cancel between the segment's own two ends, and
+    // neither its extrema nor any crossing has to be found.
+    if p.x >= bounds.x1 {
+        return i32::from(seg.end().y <= p.y) - i32::from(seg.start().y <= p.y);
     }
     let mut winding = 0;
     let mut piece_start = (0.0, seg.start());

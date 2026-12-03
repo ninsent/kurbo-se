@@ -115,7 +115,13 @@ pub fn stroke_aligned_with<'a>(
     let probe_scale = ctx.input.control_box().size().max_side();
     let miter_limit = style.miter_limit();
     let width = style.width;
-    let sanitized_dash = style.dash.as_ref().and_then(dash::sanitize);
+    // A pattern that cannot be used renders solid, and so does one that
+    // would cut the path into more dashes than there may be.
+    let sanitized_dash = style
+        .dash
+        .as_ref()
+        .and_then(dash::sanitize)
+        .filter(|d| dash::within_ceiling(d, ctx.input.elements()));
     // Cut positions only need to be accurate to within rendering tolerance;
     // asking for far more drives the subdivision search to full depth.
     let split_accuracy = tolerance.clamp(1e-4, 0.25);
@@ -231,6 +237,9 @@ pub fn stroke_aligned_with<'a>(
 
     // ---- pass 2: resolve sides ------------------------------------------
     let whole = orient::Fill::new(input);
+    // A path that is one closed contour, not crossing itself, fills its
+    // own disk: nothing to probe.
+    let lone = pieces.len() == 1 && pieces[0].closed && pieces[0].arcs.is_none();
     for piece in &mut pieces {
         let resolved = orient::resolve(
             style.alignment,
@@ -239,6 +248,7 @@ pub fn stroke_aligned_with<'a>(
             piece.closed,
             &whole,
             probe_scale,
+            lone,
         );
         piece.side = resolved.side;
         piece.fill_side = resolved.fill_side;
@@ -276,58 +286,74 @@ pub fn stroke_aligned_with<'a>(
 
     // The filled region, as closed contours re-wound so the fill is `+1`.
     // Both the solid region construction and the dash mask work from it.
-    let normalized: Vec<BezPath> = region_ix
+    let mut normalized: Vec<BezPath> = region_ix
         .iter()
         .map(|&i| normalize_orientation(&pieces[i].els, pieces[i].fill_side.unwrap()))
         .collect();
 
     let mut region_done = alloc::vec![false; pieces.len()];
+    // How far from a contour another can lie and still matter to its
+    // region at distance `d`: that distance, or as far as its longest
+    // miter reaches, and a little for the approximations. Contours whose
+    // boxes stay further apart than both reaches are built apart.
+    let reach_of = |contour: &BezPath, d: f64| {
+        d * longest_miter(contour, style.join, miter_limit) + 2.0 * tolerance
+    };
     if region_mode {
         let into_fill = uniform_fill_side[0];
-        let (specs, base) = region_setup(
-            &normalized,
-            width,
-            2.0 * tolerance / width,
-            style,
-            miter_limit,
-            tolerance,
-            source,
-        );
         let kind = if into_fill {
             crate::region::RegionKind::Erosion
         } else {
             crate::region::RegionKind::Dilation
         };
-        let loops = crate::region::region_loops(
-            &specs,
-            kind,
-            source,
-            width,
-            &base,
-            split_accuracy,
-            left,
-            right,
-            scratch,
-            sink,
-            region,
-        );
-        if into_fill {
-            // F minus the erosion.
-            for els in &normalized {
-                output.extend(els.iter());
-            }
-            for l in loops {
-                output.extend(l.reverse_subpaths().iter());
-            }
-        } else if !loops.is_empty() {
-            // The dilation minus F. Without a dilation boundary there is no
-            // region at all — emitting bare reversed contours would paint the
-            // shape itself.
-            for l in loops {
-                output.extend(l.iter());
-            }
-            for els in &normalized {
-                output.extend(els.reverse_subpaths().iter());
+        let mut ids = region_ix.clone();
+        // A dilation reaches the width out from each contour. An erosion
+        // only reads the path within the width of a contour's own fill:
+        // half the width from each.
+        let d = if into_fill { 0.5 * width } else { width };
+        for group in group_apart(&mut normalized, &mut ids, |c| reach_of(c, d)) {
+            let group = &normalized[group];
+            let (specs, base, plan) = region_setup(
+                group,
+                width,
+                2.0 * tolerance / width,
+                style,
+                miter_limit,
+                tolerance,
+                source,
+            );
+            let loops = crate::region::region_loops(
+                &specs,
+                kind,
+                source,
+                &plan,
+                width,
+                &base,
+                split_accuracy,
+                left,
+                right,
+                scratch,
+                sink,
+                region,
+            );
+            if into_fill {
+                // F minus the erosion.
+                for els in group {
+                    output.extend(els.iter());
+                }
+                for l in loops {
+                    output.extend(l.reverse_subpaths().iter());
+                }
+            } else if !loops.is_empty() {
+                // The dilation minus F. Without a dilation boundary there is
+                // no region at all — emitting bare reversed contours would
+                // paint the shape itself.
+                for l in loops {
+                    output.extend(l.iter());
+                }
+                for els in group {
+                    output.extend(els.reverse_subpaths().iter());
+                }
             }
         }
         for &i in &region_ix {
@@ -365,39 +391,52 @@ pub fn stroke_aligned_with<'a>(
         .collect();
     if !center_ix.is_empty() {
         let half = 0.5 * width;
-        let normalized_c: Vec<BezPath> = center_ix
+        let mut normalized_c: Vec<BezPath> = center_ix
             .iter()
             .map(|&i| {
-                let fill = orient::fill_side(pieces[i].els.elements(), &whole, probe_scale);
+                let fill = if lone {
+                    orient::own_disk(pieces[i].els.elements())
+                } else {
+                    orient::fill_side(pieces[i].els.elements(), &whole, probe_scale)
+                };
                 normalize_orientation(&pieces[i].els, fill)
             })
             .collect();
-        let (specs, base) = region_setup(
-            &normalized_c,
-            half,
-            2.0 * tolerance / half.max(1e-12),
-            style,
-            miter_limit,
-            tolerance,
-            source,
-        );
-        let dilation = crate::region::region_loops(
-            &specs,
-            crate::region::RegionKind::Dilation,
-            source,
-            half,
-            &base,
-            split_accuracy,
-            left,
-            right,
-            scratch,
-            sink,
-            region,
-        );
-        // The dilation of nondegenerate geometry always exists; if it comes
-        // back empty, fall through to the direct band rather than vanish.
-        if !dilation.is_empty() {
-            // Emit the dilation now: the erosion is built in the same storage.
+        let mut ids = center_ix.clone();
+        for group in group_apart(&mut normalized_c, &mut ids, |c| reach_of(c, half)) {
+            let done = &ids[group.clone()];
+            let group = &normalized_c[group];
+            let (specs, base, plan) = region_setup(
+                group,
+                half,
+                2.0 * tolerance / half.max(1e-12),
+                style,
+                miter_limit,
+                tolerance,
+                source,
+            );
+            let dilation = crate::region::region_loops(
+                &specs,
+                crate::region::RegionKind::Dilation,
+                source,
+                &plan,
+                half,
+                &base,
+                split_accuracy,
+                left,
+                right,
+                scratch,
+                sink,
+                region,
+            );
+            // The dilation of nondegenerate geometry always exists; if it
+            // comes back empty, fall through to the direct band rather than
+            // vanish.
+            if dilation.is_empty() {
+                continue;
+            }
+            // Emit the dilation now: the erosion is built in the same
+            // storage.
             for l in dilation {
                 output.extend(l.iter());
             }
@@ -405,6 +444,7 @@ pub fn stroke_aligned_with<'a>(
                 &specs,
                 crate::region::RegionKind::Erosion,
                 source,
+                &plan,
                 half,
                 &base,
                 split_accuracy,
@@ -417,7 +457,7 @@ pub fn stroke_aligned_with<'a>(
             for l in erosion {
                 output.extend(l.reverse_subpaths().iter());
             }
-            for &i in &center_ix {
+            for &i in done {
                 region_done[i] = true;
             }
         }
@@ -556,7 +596,11 @@ fn region_setup<'a>(
     miter_limit: f64,
     tolerance: f64,
     index: &mut crate::region::SourceIndex,
-) -> (Vec<crate::region::ContourSpec<'a>>, BandParams<'static>) {
+) -> (
+    Vec<crate::region::ContourSpec<'a>>,
+    BandParams<'static>,
+    crate::region::IndexPlan<'a>,
+) {
     let specs = normalized
         .iter()
         .map(|els| crate::region::ContourSpec {
@@ -566,14 +610,16 @@ fn region_setup<'a>(
             fill_side: StrokeSide::Right,
         })
         .collect();
-    index.rebuild_with_joins(
-        normalized,
-        (w * 1e-3).max(tolerance * 0.1),
-        style.join,
+    // The index is built when the construction first has to cut.
+    index.invalidate();
+    let plan = crate::region::IndexPlan {
+        contours: normalized,
+        flat_tol: (w * 1e-3).max(tolerance * 0.1),
+        join: style.join,
         miter_limit,
         join_thresh,
-        w,
-    );
+        reach: w,
+    };
     let base = BandParams {
         d_left: 0.0,
         d_right: 0.0,
@@ -587,7 +633,101 @@ fn region_setup<'a>(
         crossing_eps: 0.0,
         raw_offset: true,
     };
-    (specs, base)
+    (specs, base, plan)
+}
+
+/// How far the longest miter of the closed `contour` reaches from its
+/// corner, in widths: `1 / cos(θ/2)` for a turn of `θ` within the miter
+/// limit, and 1 where nothing miters.
+fn longest_miter(contour: &BezPath, join: kurbo::Join, miter_limit: f64) -> f64 {
+    if join != kurbo::Join::Miter {
+        return 1.0;
+    }
+    let tangents = || contour.segments().map(|seg| crate::expand::tangents(&seg));
+    let Some((_, mut t_in)) = tangents().last() else {
+        return 1.0;
+    };
+    let mut longest: f64 = 1.0;
+    for (t_out, t_end) in tangents() {
+        let (cross, dot) = (t_in.cross(t_out), t_in.dot(t_out));
+        let hypot = crate::math::hypot(cross, dot);
+        if hypot > 0.0 && 2.0 * hypot < (hypot + dot) * miter_limit * miter_limit {
+            longest = longest.max(crate::math::sqrt(2.0 * hypot / (hypot + dot)));
+        }
+        t_in = t_end;
+    }
+    longest
+}
+
+/// Sort `contours` into groups that cannot touch one another, and `ids`
+/// along with them, and return each group's range.
+///
+/// Two contours share a group if their control boxes, each grown by its
+/// `reach`, overlap, directly or through others. Apart, their bands cannot
+/// meet, and neither lies inside the other, so each group's region is its
+/// own: an outline that needs cutting no longer puts every other shape in
+/// the path through the cutting too.
+fn group_apart(
+    contours: &mut Vec<BezPath>,
+    ids: &mut Vec<usize>,
+    reach: impl Fn(&BezPath) -> f64,
+) -> Vec<core::ops::Range<usize>> {
+    let n = contours.len();
+    if n < 2 {
+        return alloc::vec![0..n];
+    }
+    let boxes: Vec<kurbo::Rect> = contours
+        .iter()
+        .map(|c| {
+            let reach = reach(c);
+            c.control_box().inflate(reach, reach)
+        })
+        .collect();
+    // Merge by box, sweeping in `x`.
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| boxes[a].x0.total_cmp(&boxes[b].x0));
+    for (k, &i) in order.iter().enumerate() {
+        for &j in &order[k + 1..] {
+            if boxes[j].x0 > boxes[i].x1 {
+                break;
+            }
+            if boxes[j].y0 <= boxes[i].y1 && boxes[i].y0 <= boxes[j].y1 {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                if a != b {
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    // Each group in the order of its first contour, its members in theirs.
+    let mut keyed: Vec<(usize, usize)> = (0..n).map(|i| (find(&mut parent, i), i)).collect();
+    keyed.sort_unstable();
+    if keyed[n - 1].0 == keyed[0].0 {
+        return alloc::vec![0..n];
+    }
+    let sorted: Vec<BezPath> = keyed
+        .iter()
+        .map(|&(_, i)| core::mem::take(&mut contours[i]))
+        .collect();
+    *ids = keyed.iter().map(|&(_, i)| ids[i]).collect();
+    *contours = sorted;
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for k in 1..=n {
+        if k == n || keyed[k].0 != keyed[start].0 {
+            groups.push(start..k);
+            start = k;
+        }
+    }
+    groups
 }
 
 /// Re-wind a closed contour so that the filled side lies to the right of

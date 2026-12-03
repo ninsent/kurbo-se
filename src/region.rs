@@ -46,6 +46,7 @@ use core::ops::RangeInclusive;
 use kurbo::{BezPath, Join, ParamCurve, PathEl, PathSeg, Point, Rect, Shape, Vec2};
 
 use crate::buckets::{Bands, Buckets};
+use crate::expand::Draw;
 use crate::expand::{Band, BandParams};
 use crate::math;
 use crate::split;
@@ -101,6 +102,10 @@ struct EdgeIndex {
     ends: Vec<u8>,
     /// The `y` range of each edge: working storage of [`EdgeIndex::reindex`].
     spans: Vec<(f64, f64)>,
+    /// The edges in order of the left ends of their `x` ranges, ties by
+    /// index: working storage of [`EdgeIndex::reindex`], which lists each
+    /// band in that order.
+    order: Vec<(f64, u32)>,
     /// The fine bands the edges are listed by.
     bands: Bands,
     /// The edges whose `y` range meets each fine band, by left end.
@@ -116,6 +121,10 @@ struct EdgeIndex {
     min_rise: f64,
 }
 
+/// A bucket with fewer edges than this is read whole for a winding; see
+/// [`EdgeIndex::winding_where`].
+const SIDED: usize = 24;
+
 /// Edges listed by band, each band sorted by the left end of the edges'
 /// `x` ranges, with the running maximum of their right ends alongside.
 #[derive(Default, Debug)]
@@ -127,18 +136,14 @@ struct XBands {
 }
 
 impl XBands {
-    /// Sort each band of the freshly rebuilt `buckets` by left end, and
-    /// record the running maxima of the right ends. Keeps the storage.
-    fn sort_by_left_end(&mut self, edges: &[(Point, Point, u32, bool)]) {
+    /// Record the running maxima of the right ends in each band of the
+    /// freshly rebuilt `buckets`, which lists every band by left end
+    /// already. Keeps the storage.
+    fn note_reach(&mut self, edges: &[(Point, Point, u32, bool)]) {
         let XBands { buckets, reach } = self;
         reach.clear();
         reach.resize(buckets.total(), 0.0);
         for k in 0..buckets.len() {
-            buckets.get_mut(k).sort_by(|&i, &j| {
-                let (ai, bi, _, _) = edges[i as usize];
-                let (aj, bj, _, _) = edges[j as usize];
-                x_range(ai, bi).0.total_cmp(&x_range(aj, bj).0)
-            });
             let mut far = f64::NEG_INFINITY;
             let from = buckets.offset(k);
             for (e, &ix) in buckets.get(k).iter().enumerate() {
@@ -185,6 +190,7 @@ impl CoarseRows {
         spans: &[(f64, f64)],
         edges: &[(Point, Point, u32, bool)],
         radius: f64,
+        order: &[(f64, u32)],
     ) {
         // A group holds at least four fine bands. With fewer bands there is
         // no group to build, and no need to measure the outline.
@@ -212,11 +218,12 @@ impl CoarseRows {
             let k = bands.spanned(span);
             (*k.start() as u32, *k.end() as u32)
         }));
-        rows.buckets
-            .rebuild_by_bands(bands.len().div_ceil(group), edges.len(), |i| {
-                fine[i].0 as usize / group..=fine[i].1 as usize / group
-            });
-        rows.sort_by_left_end(edges);
+        rows.buckets.rebuild_in_order(
+            bands.len().div_ceil(group),
+            order.iter().map(|&(_, ix)| ix as usize),
+            |i| fine[i].0 as usize / group..=fine[i].1 as usize / group,
+        );
+        rows.note_reach(edges);
     }
 
     /// The groups holding the fine bands `fine`.
@@ -258,6 +265,7 @@ impl EdgeIndex {
         let EdgeIndex {
             edges,
             spans,
+            order,
             bands,
             rows,
             coarse,
@@ -268,9 +276,22 @@ impl EdgeIndex {
         spans.clear();
         spans.extend(edges.iter().map(|&(a, b, _, _)| y_range(a, b)));
         *bands = Bands::fine(spans);
-        rows.buckets.rebuild(bands, spans);
-        rows.sort_by_left_end(edges);
-        coarse.rebuild(bands, spans, edges, radius);
+        // Every band lists its edges by left end, ties by index: the edges
+        // are put in that order once and handed to the bands so.
+        order.clear();
+        order.extend(
+            edges
+                .iter()
+                .enumerate()
+                .map(|(ix, &(a, b, _, _))| (x_range(a, b).0, ix as u32)),
+        );
+        order.sort_unstable_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+        rows.buckets
+            .rebuild_in_order(bands.len(), order.iter().map(|&(_, ix)| ix as usize), |i| {
+                bands.spanned(spans[i])
+            });
+        rows.note_reach(edges);
+        coarse.rebuild(bands, spans, edges, radius, order);
         *scale = edges
             .iter()
             .map(|(a, b, _, _)| a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs()))
@@ -302,22 +323,79 @@ impl EdgeIndex {
     /// spans that bucket, and visiting a neighbour would double-count edges
     /// registered in both, breaking the cancellation that makes the winding
     /// zero outside the shape.
+    ///
+    /// Of that bucket, only the edges on one side of `p` are looked at. The
+    /// winding counts the edges that cross `p`'s height to its right, up
+    /// as one and down as minus one. The kept edges are closed loops, so
+    /// all that cross that height sum to nothing, and those to the left
+    /// sum to minus the winding. The bucket is in order of left ends, with
+    /// the running maximum of right ends beside it, so the edges wholly to
+    /// the left are a run at its start and those wholly to the right a run
+    /// at its end, and whichever of the two counts is over fewer edges is
+    /// made. An edge near enough to `p` to be on either side is put to the
+    /// same test in both, so they agree to the last bit. On a braid of a
+    /// thousand lines, where a bucket holds every strand that passes its
+    /// height, this was a third of the construction.
     fn winding_where(&self, p: Point, keep: impl Fn(u32) -> bool) -> i32 {
-        let mut w = 0;
-        for &ix in self.rows.buckets.get(self.bands.of(p.y)) {
+        let (ids, reach) = self.rows.band(self.bands.of(p.y));
+        // How the edge `ix` crosses `p`'s height: up as 1, down as -1, not
+        // at all as 0, and whether it does so to the right of `p`.
+        let crossing = |ix: u32| -> (i32, bool) {
             let (a, b, tag, _) = self.edges[ix as usize];
             if !keep(tag) {
-                continue;
+                return (0, false);
             }
             if a.y <= p.y {
-                if b.y > p.y && (b - a).cross(p - a) > 0.0 {
-                    w += 1;
+                if b.y > p.y {
+                    return (1, (b - a).cross(p - a) > 0.0);
                 }
-            } else if b.y <= p.y && (b - a).cross(p - a) < 0.0 {
-                w -= 1;
+            } else if b.y <= p.y {
+                return (-1, (b - a).cross(p - a) < 0.0);
             }
+            (0, false)
+        };
+        let right = |ids: &[u32]| -> i32 {
+            ids.iter()
+                .map(|&ix| crossing(ix))
+                .filter(|&(_, right)| right)
+                .map(|(sign, _)| sign)
+                .sum()
+        };
+        // A short bucket is read through, as every bucket was.
+        if ids.len() < SIDED {
+            let mut w = 0;
+            for &ix in ids {
+                let (a, b, tag, _) = self.edges[ix as usize];
+                if !keep(tag) {
+                    continue;
+                }
+                if a.y <= p.y {
+                    if b.y > p.y && (b - a).cross(p - a) > 0.0 {
+                        w += 1;
+                    }
+                } else if b.y <= p.y && (b - a).cross(p - a) < 0.0 {
+                    w -= 1;
+                }
+            }
+            return w;
         }
-        w
+        // Past the margin an edge's side is beyond any rounding.
+        let margin = 1e-9 * (crate::math::abs(p.x) + self.scale);
+        let from = reach.partition_point(|&far| far < p.x - margin);
+        let to = ids.partition_point(|&ix| {
+            let (a, b, _, _) = self.edges[ix as usize];
+            x_range(a, b).0 <= p.x + margin
+        });
+        if ids.len() - from <= to {
+            return right(&ids[from..]);
+        }
+        let left: i32 = ids[..to]
+            .iter()
+            .map(|&ix| crossing(ix))
+            .filter(|&(_, right)| !right)
+            .map(|(sign, _)| sign)
+            .sum();
+        -left
     }
 
     /// Whether the box of any edge meets `r`.
@@ -341,6 +419,32 @@ impl EdgeIndex {
                     x_range(a, b).1 >= r.x0 && y0 <= r.y1 && y1 >= r.y0
                 })
         })
+    }
+
+    /// The edges whose boxes meet `r`, each once, in rising order: what
+    /// [`EdgeIndex::any_edge_box_meets`] looks through, collected. Keeps
+    /// the storage.
+    fn ids_meeting(&self, r: Rect, ids: &mut Vec<u32>) {
+        ids.clear();
+        let (rows, bands) = self.distance_rows(&self.bands.spanned((r.y0, r.y1)));
+        for k in bands {
+            let (band, reach) = rows.band(k);
+            let from = reach.partition_point(|&far| far < r.x0);
+            for &ix in &band[from..] {
+                let (a, b, _, _) = self.edges[ix as usize];
+                let (x0, x1) = x_range(a, b);
+                if x0 > r.x1 {
+                    break;
+                }
+                let (y0, y1) = y_range(a, b);
+                if x1 >= r.x0 && y0 <= r.y1 && y1 >= r.y0 {
+                    ids.push(ix);
+                }
+            }
+        }
+        // An edge is listed in every band it spans.
+        ids.sort_unstable();
+        ids.dedup();
     }
 
     /// Whether any edge passing `keep` lies within `sqrt(r_sq)` of `p`.
@@ -368,6 +472,49 @@ impl EdgeIndex {
         keep: impl Fn(u32, bool) -> bool,
         skip: u8,
     ) -> bool {
+        self.first_within(p, r_sq, keep, skip).is_some()
+    }
+
+    /// [`EdgeIndex::within_where`], asking first the edge that answered the
+    /// question before, which `last` holds.
+    ///
+    /// The points a construction asks about come along a strand of an
+    /// offset, a piece and a crossing at a time, and where the strand runs
+    /// inside the band, as most of a shredded outline does, one edge of
+    /// the source is near all of them. Any edge near enough answers the
+    /// question, so that one is tried before the bands are searched. The
+    /// test it is put to is the search's own, so the answer is the same.
+    fn within_near(
+        &self,
+        last: &core::cell::Cell<u32>,
+        p: Point,
+        r_sq: f64,
+        keep: impl Fn(u32, bool) -> bool,
+        skip: u8,
+    ) -> bool {
+        let ix = last.get();
+        if let Some(&(_, _, tag, real)) = self.edges.get(ix as usize) {
+            if keep(tag, real) && self.edge_within(ix, p, r_sq, skip) {
+                return true;
+            }
+        }
+        match self.first_within(p, r_sq, keep, skip) {
+            Some(ix) => {
+                last.set(ix);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The first edge the search of [`EdgeIndex::within_where`] finds.
+    fn first_within(
+        &self,
+        p: Point,
+        r_sq: f64,
+        keep: impl Fn(u32, bool) -> bool,
+        skip: u8,
+    ) -> Option<u32> {
         let r = crate::math::sqrt(r_sq);
         let fine = self.bands.searched((p.y - r, p.y + r));
         // Two copies of the scan. The common one, over the fine bands, then
@@ -395,7 +542,7 @@ impl EdgeIndex {
         keep: impl Fn(u32, bool) -> bool,
         skip: u8,
         listed: impl Fn(u32) -> bool,
-    ) -> bool {
+    ) -> Option<u32> {
         let r = crate::math::sqrt(r_sq);
         let margin = 1e-9 * (crate::math::abs(p.x) + r);
         let (lo_x, hi_x) = (p.x - r - margin, p.x + r + margin);
@@ -408,11 +555,11 @@ impl EdgeIndex {
                     break;
                 }
                 if listed(ix) && keep(tag, real) && self.edge_within(ix, p, r_sq, skip) {
-                    return true;
+                    return Some(ix);
                 }
             }
         }
-        false
+        None
     }
 
     /// Whether edge `ix` lies within `sqrt(r_sq)` of `p`: the per-edge test
@@ -468,6 +615,9 @@ impl EdgeIndex {
 #[derive(Default, Debug)]
 pub(crate) struct SourceIndex {
     index: EdgeIndex,
+    /// Whether the index holds what the current construction's
+    /// [`IndexPlan`] describes.
+    fresh: bool,
     flat_tol: f64,
     /// The corners of the contours, where a band emits a join. Empty unless
     /// built by [`SourceIndex::rebuild_with_joins`].
@@ -485,6 +635,10 @@ pub(crate) struct SourceIndex {
     corner_at: Vec<Option<usize>>,
     meeting: Vec<(usize, usize)>,
     corner_spans: Vec<(f64, f64)>,
+    /// The edges that last answered [`SourceIndex::is_clear_of_joined`]
+    /// and [`SourceIndex::is_clear_of`]; see [`EdgeIndex::within_near`].
+    near_joined: core::cell::Cell<u32>,
+    near_plain: core::cell::Cell<u32>,
 }
 
 /// A corner of a source contour: a joint where the outline turns by more
@@ -701,6 +855,28 @@ impl SourceIndex {
         self.corner_reach = 0.0;
     }
 
+    /// Forget what the index holds: the next [`SourceIndex::ensure`]
+    /// builds it.
+    pub(crate) fn invalidate(&mut self) {
+        self.fresh = false;
+    }
+
+    /// Build the index from `plan`, unless it has been since the last
+    /// [`SourceIndex::invalidate`].
+    fn ensure(&mut self, plan: &IndexPlan<'_>) {
+        if !self.fresh {
+            self.rebuild_with_joins(
+                plan.contours,
+                plan.flat_tol,
+                plan.join,
+                plan.miter_limit,
+                plan.join_thresh,
+                plan.reach,
+            );
+            self.fresh = true;
+        }
+    }
+
     /// Rebuild as an index over closed `contours`, tagged by ordinal, that
     /// also knows where a band with `join` emits joins: see [`Corner`].
     /// `reach` is the widest width [`SourceIndex::is_clear_of_joined`] will
@@ -838,15 +1014,19 @@ impl SourceIndex {
                     .iter()
                     .map(|c| (c.v.y - reach * c.reach, c.v.y + reach * c.reach)),
             );
-            corner_buckets.rebuild(&index.bands, corner_spans);
-            // Sort each band by `x`, so a query visits only the corners within
-            // reach sideways, not every corner in the band. A band across the
-            // top of a gear holds dozens of teeth.
-            for k in 0..index.bands.len() {
-                corner_buckets
-                    .get_mut(k)
-                    .sort_by(|&i, &j| corners[i as usize].v.x.total_cmp(&corners[j as usize].v.x));
-            }
+            // Each band lists its corners by `x`, so a query visits only
+            // the corners within reach sideways, not every corner in the
+            // band. A band across the top of a gear holds dozens of teeth.
+            // The corners are put in that order once, ties by index.
+            let by_x = &mut index.order;
+            by_x.clear();
+            by_x.extend(corners.iter().enumerate().map(|(i, c)| (c.v.x, i as u32)));
+            by_x.sort_unstable_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+            corner_buckets.rebuild_in_order(
+                index.bands.len(),
+                by_x.iter().map(|&(_, i)| i as usize),
+                |i| index.bands.spanned(corner_spans[i]),
+            );
         }
         self.flat_tol = flat_tol;
     }
@@ -870,9 +1050,10 @@ impl SourceIndex {
         } else {
             OUT_START | OUT_END
         };
+        let own = |tag: u32, real: bool| real && tag == contour as u32;
         if self
             .index
-            .within_where(p, r * r, |tag, real| real && tag == contour as u32, skip)
+            .within_near(&self.near_joined, p, r * r, own, skip)
         {
             return false;
         }
@@ -897,7 +1078,8 @@ impl SourceIndex {
         if thresh_sq <= 0.0 {
             return true;
         }
-        !self.index.within_where(
+        !self.index.within_near(
+            &self.near_plain,
             p,
             thresh_sq,
             |tag, real| real && contour.is_none_or(|c| c as u32 == tag),
@@ -929,14 +1111,41 @@ impl SourceIndex {
     /// that its cross products with points the slack away could fall into
     /// that range, the test says no. No real outline has such an edge.
     pub(crate) fn is_box_clear(&self, rect: Rect, margin: f64) -> bool {
+        match self.box_slack(rect, margin) {
+            Some(slack) => !self.index.any_edge_box_meets(rect.inflate(slack, slack)),
+            None => false,
+        }
+    }
+
+    /// How far [`SourceIndex::is_box_clear`] grows `rect` for `margin`
+    /// before comparing it with the edges' boxes, or `None` where it says
+    /// no without looking.
+    pub(crate) fn box_slack(&self, rect: Rect, margin: f64) -> Option<f64> {
         let scale =
             margin + rect.size().max_side() + rect.origin().to_vec2().hypot() + self.index.scale;
         let slack = margin + 1e-9 * scale;
-        if self.index.min_rise * slack < 1e-280 {
-            return false;
-        }
-        let r = rect.inflate(slack, slack);
-        !self.index.any_edge_box_meets(r)
+        (self.index.min_rise * slack >= 1e-280).then_some(slack)
+    }
+
+    /// The edges of the flattened path whose boxes meet `rect`, each once,
+    /// into `out`: an edge's ends, and whether it is part of the path
+    /// (an implicit closing chord is not). `ids` is working storage.
+    ///
+    /// Every query above can be answered from these for points inside
+    /// `rect`, as long as nothing asked about reaches out of it: see
+    /// [`crate::clip`].
+    pub(crate) fn edges_meeting(
+        &self,
+        rect: Rect,
+        ids: &mut Vec<u32>,
+        out: &mut Vec<(Point, Point, bool)>,
+    ) {
+        self.index.ids_meeting(rect, ids);
+        out.clear();
+        out.extend(ids.iter().map(|&ix| {
+            let (a, b, _, real) = self.index.edges[ix as usize];
+            (a, b, real)
+        }));
     }
 
     /// Whether every edge of the path bounds its fill, given which contours
@@ -984,11 +1193,6 @@ impl SourceIndex {
             let others = self.index.winding_where(a, |t| t as usize != tag);
             others == if cw[tag] { 0 } else { 1 }
         })
-    }
-
-    /// Flattening tolerance, subtracted from distance thresholds.
-    fn slack(&self) -> f64 {
-        self.flat_tol
     }
 }
 
@@ -1073,6 +1277,312 @@ impl RawIndex {
     }
 }
 
+/// What a construction's [`SourceIndex`] is built from, once it is needed:
+/// the closed contours, wound so the fill is `+1`, and the join shapes of
+/// the band (see [`SourceIndex::rebuild_with_joins`]).
+///
+/// Most outlines never need it. Where nothing crosses the raw offsets, each
+/// loop is settled by a few points tested against the contours directly,
+/// and flattening and bucketing every edge would cost more than all the
+/// rest.
+pub(crate) struct IndexPlan<'a> {
+    pub contours: &'a [BezPath],
+    pub flat_tol: f64,
+    pub join: Join,
+    pub miter_limit: f64,
+    pub join_thresh: f64,
+    pub reach: f64,
+}
+
+impl IndexPlan<'_> {
+    /// The flattening tolerance the index settles on, as
+    /// [`SourceIndex::rebuild_with_joins`] works it out.
+    fn slack(&self) -> f64 {
+        let extent = self
+            .contours
+            .iter()
+            .map(|c| c.control_box().size().max_side())
+            .fold(0.0, f64::max);
+        self.flat_tol.max(extent * MIN_RELATIVE_FLAT_TOL).max(1e-9)
+    }
+}
+
+/// How far a point may lie from the box of `seg`'s control points, as a
+/// squared distance.
+fn box_gap2(seg: &PathSeg, p: Point) -> f64 {
+    let b = crate::clip::control_box(seg);
+    let dx = (b.x0 - p.x).max(p.x - b.x1).max(0.0);
+    let dy = (b.y0 - p.y).max(p.y - b.y1).max(0.0);
+    dx * dx + dy * dy
+}
+
+/// The parameter of the point of `seg` nearest `p` and its squared
+/// distance. A line's parameter is not clamped, so that it tells whether
+/// `p` lies past an end.
+fn foot(seg: &PathSeg, p: Point, accuracy: f64) -> (f64, f64) {
+    match seg {
+        PathSeg::Line(l) => {
+            let ab = l.p1 - l.p0;
+            let len2 = ab.hypot2();
+            let t = if len2 > 0.0 {
+                (p - l.p0).dot(ab) / len2
+            } else {
+                0.0
+            };
+            (t, ((p - l.p0) - t.clamp(0.0, 1.0) * ab).hypot2())
+        }
+        _ => {
+            let near = kurbo::ParamCurveNearest::nearest(seg, p, accuracy);
+            let (t0, t1) = crate::expand::tangents(seg);
+            // At an end, `p` is past it if it lies beyond the end's normal.
+            let t = if near.t <= 0.0 && (p - seg.start()).dot(t0) < 0.0 {
+                -1.0
+            } else if near.t >= 1.0 && (p - seg.end()).dot(t1) > 0.0 {
+                2.0
+            } else {
+                near.t
+            };
+            (t, near.distance_sq)
+        }
+    }
+}
+
+/// Whether any point of the closed path `els` lies within `r` of `p`.
+fn contour_within(els: &[PathEl], p: Point, r: f64) -> bool {
+    kurbo::segments(els.iter().copied())
+        .any(|seg| box_gap2(&seg, p) < r * r && foot(&seg, p, (1e-3 * r).max(1e-12)).1 < r * r)
+}
+
+/// Whether `p` lies inside the band of the closed contour `els` at width
+/// `r`, on the side the fill is on if `into_fill` and the other side if
+/// not: what [`SourceIndex::is_clear_of_joined`] denies, worked out from
+/// the contour itself instead of its index.
+///
+/// The band is each segment's strip and each corner's join, in its real
+/// shape (see [`Corner`]). Past the end of a segment only the join counts,
+/// where that end has one on this side.
+fn band_covers(els: &[PathEl], p: Point, r: f64, into_fill: bool, base: &BandParams<'_>) -> bool {
+    let segs = || kurbo::segments(els.iter().copied()).filter(|s| !math::is_degenerate(s));
+    let Some(last) = segs().last() else {
+        return false;
+    };
+    // The corner where `b` follows `a`, if the band has a join there on
+    // this side.
+    let joined = |a: &PathSeg, b: &PathSeg| {
+        let (t_in, t_out) = (crate::expand::tangents(a).1, crate::expand::tangents(b).0);
+        Corner::at(
+            b.start(),
+            t_in,
+            t_out,
+            base.join,
+            base.miter_limit,
+            base.join_thresh,
+            0,
+        )
+        .filter(|c| c.into_fill == into_fill)
+    };
+    let reach = r * base.miter_limit.max(1.0);
+    let accuracy = (1e-3 * r).max(1e-12);
+    let first = segs().next().unwrap_or(last);
+    let mut prev = last;
+    let mut iter = segs().peekable();
+    while let Some(seg) = iter.next() {
+        let next = iter.peek().copied().unwrap_or(first);
+        // The join at this segment's start.
+        if (seg.start() - p).hypot2() < reach * reach {
+            if let Some(corner) = joined(&prev, &seg) {
+                if corner.covers(p, r) {
+                    return true;
+                }
+            }
+        }
+        if box_gap2(&seg, p) < r * r {
+            let (t, d2) = foot(&seg, p, accuracy);
+            if d2 < r * r {
+                let past_join = if t < 0.0 {
+                    joined(&prev, &seg).is_some()
+                } else if t > 1.0 {
+                    joined(&seg, &next).is_some()
+                } else {
+                    false
+                };
+                if !past_join {
+                    return true;
+                }
+            }
+        }
+        prev = seg;
+    }
+    false
+}
+
+/// The control box of the closed contour `els`.
+fn contour_box(els: &[PathEl]) -> Rect {
+    kurbo::segments(els.iter().copied())
+        .map(|seg| crate::clip::control_box(&seg))
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::ZERO)
+}
+
+/// What [`CleanCheck::valid`] tests a loop against.
+struct CleanCheck<'a> {
+    contours: &'a [ContourSpec<'a>],
+    raws: &'a [BezPath],
+    /// The control boxes of the contours and of the raw loops.
+    boxes: &'a [Rect],
+    raw_boxes: &'a [Rect],
+    kind: RegionKind,
+    thresh: f64,
+    fuzz: f64,
+    /// Whether more than one loop is live, so that each has to be placed
+    /// among the others.
+    cross_check: bool,
+    base: &'a BandParams<'a>,
+}
+
+impl CleanCheck<'_> {
+    /// Whether `q`, a point of loop `ri`'s offset, bounds the region: the
+    /// test [`region_loops`] puts every piece to, run against the contours
+    /// and the raw loops themselves instead of their indexes.
+    fn bounds(&self, q: Point, ri: usize, expected: i32) -> bool {
+        // Outside the band of its own contour, joins in their real shape.
+        let into_fill = self.kind == RegionKind::Erosion;
+        if band_covers(self.contours[ri].els, q, self.thresh, into_fill, self.base) {
+            return false;
+        }
+        // On the right side of the fill.
+        let filled = self
+            .contours
+            .iter()
+            .zip(self.boxes)
+            .filter(|(_, b)| b.contains(q))
+            .map(|(c, _)| crate::orient::winding(c.els, q))
+            .sum::<i32>()
+            != 0;
+        if filled != (self.kind == RegionKind::Erosion) {
+            return false;
+        }
+        if !self.cross_check {
+            return true;
+        }
+        // Neither swallowed by the other loops' region nor fuzzily close
+        // to one of them.
+        let mut wound = 0;
+        for (j, (raw, b)) in self.raws.iter().zip(self.raw_boxes).enumerate() {
+            if j == ri || raw.elements().len() < 2 {
+                continue;
+            }
+            if b.contains(q) {
+                wound += crate::orient::winding(raw.elements(), q);
+            }
+            if b.inflate(self.fuzz, self.fuzz).contains(q)
+                && contour_within(raw.elements(), q, self.fuzz)
+            {
+                return false;
+            }
+        }
+        wound == expected
+    }
+
+    /// Whether raw loop `ri`, which nothing crosses, bounds the region:
+    /// `None` where points along it disagree, which only the full
+    /// construction can settle.
+    ///
+    /// A loop that nothing crosses is boundary all the way round or not at
+    /// all, so a few points of it decide: the middles of its first, middle
+    /// and last pieces. A loop turned inside out, as a circle's is past
+    /// its radius, fails there: its points lie nearer the contour than the
+    /// width.
+    fn valid(&self, ri: usize, expected: i32) -> Option<bool> {
+        let raw = &self.raws[ri];
+        let n = raw.segments().count();
+        let picks = [0, n / 2, n.saturating_sub(1)];
+        let mut verdict = None;
+        for (ix, seg) in raw.segments().enumerate() {
+            if !picks.contains(&ix) {
+                continue;
+            }
+            let valid = self.bounds(seg.eval(0.5), ri, expected);
+            match verdict {
+                None => verdict = Some(valid),
+                Some(v) if v != valid => return None,
+                Some(_) => {}
+            }
+        }
+        verdict
+    }
+}
+
+/// Settles loops that nothing crosses, each as a whole (see
+/// [`CleanCheck`]).
+struct Settle<'a> {
+    contours: &'a [ContourSpec<'a>],
+    kind: RegionKind,
+    thresh: f64,
+    fuzz: f64,
+    base: &'a BandParams<'a>,
+    accuracy: f64,
+}
+
+impl Settle<'_> {
+    /// Move the loops of `raws` that bound the region into `loops`, and
+    /// return `true`; or return `false`, with `raws` as they were, where
+    /// points along one loop disagree and only the full construction can
+    /// tell. `cw` says which way each contour runs; the rest is working
+    /// storage.
+    fn run(
+        &self,
+        raws: &mut [BezPath],
+        cw: &[bool],
+        boxes: &mut Vec<Rect>,
+        raw_boxes: &mut Vec<Rect>,
+        keep: &mut Vec<bool>,
+        loops: &mut Paths,
+    ) -> bool {
+        boxes.clear();
+        boxes.extend(self.contours.iter().map(|c| contour_box(c.els)));
+        raw_boxes.clear();
+        raw_boxes.extend(raws.iter().map(|r| r.control_box()));
+        let check = CleanCheck {
+            contours: self.contours,
+            raws,
+            boxes,
+            raw_boxes,
+            kind: self.kind,
+            thresh: self.thresh,
+            fuzz: self.fuzz,
+            cross_check: raws.iter().filter(|r| r.elements().len() >= 2).count() >= 2,
+            base: self.base,
+        };
+        keep.clear();
+        keep.resize(raws.len(), false);
+        for (ri, raw) in raws.iter().enumerate() {
+            if raw.elements().len() < 2 {
+                continue;
+            }
+            // An offset runs the way its contour does. Where the width
+            // passes half the local thickness, the two sides' offsets swap
+            // places, and the loop between their crossings runs the other
+            // way round: inside out, and no boundary of the region. Its
+            // points can lie within the pruning slack of the width, so the
+            // distance test alone would pass it.
+            if (raw.elements().area() >= 0.0) != cw[ri] {
+                continue;
+            }
+            match check.valid(ri, if cw[ri] { 0 } else { 1 }) {
+                Some(true) => keep[ri] = substantial_loop(raw, self.accuracy),
+                Some(false) => {}
+                None => return false,
+            }
+        }
+        loops.clear();
+        for (raw, _) in raws.iter_mut().zip(keep.iter()).filter(|(_, keep)| **keep) {
+            core::mem::swap(loops.push_new(), raw);
+        }
+        true
+    }
+}
+
 /// Build the boundary loops of the eroded or dilated region.
 ///
 /// An empty result for [`RegionKind::Erosion`] means the erosion vanished:
@@ -1081,7 +1591,8 @@ impl RawIndex {
 pub(crate) fn region_loops<'w>(
     contours: &[ContourSpec<'_>],
     kind: RegionKind,
-    index: &SourceIndex,
+    index: &mut SourceIndex,
+    plan: &IndexPlan<'_>,
     width: f64,
     base: &BandParams<'_>,
     accuracy: f64,
@@ -1094,15 +1605,22 @@ pub(crate) fn region_loops<'w>(
     // Resolution of the pruning predicate. Offset approximation, tolerance
     // and flattening error stack up to about this length; features smaller
     // than it fall inside the documented boundary band.
-    let fuzz = PRUNE_SLACK * width + 2.0 * base.tolerance + index.slack();
+    let slack = plan.slack();
+    let fuzz = PRUNE_SLACK * width + 2.0 * base.tolerance + slack;
 
     let RegionWork {
         raws,
+        trimmed,
+        marks,
         cut,
         raw_index,
         cw,
+        boxes,
+        raw_boxes,
         keep,
         pieces,
+        runs,
+        mids,
         kept,
         stitch_work,
         loops,
@@ -1113,7 +1631,13 @@ pub(crate) fn region_loops<'w>(
         raws.resize_with(contours.len(), BezPath::new);
     }
     let raws = &mut raws[..contours.len()];
-    for (c, dst) in contours.iter().zip(raws.iter_mut()) {
+    if trimmed.len() < contours.len() {
+        trimmed.resize_with(contours.len(), BezPath::new);
+    }
+    let trimmed = &mut trimmed[..contours.len()];
+    // Whether every inner corner could be cut where it lies.
+    let mut all_cut = true;
+    for ((c, dst), cut_dst) in contours.iter().zip(raws.iter_mut()).zip(trimmed.iter_mut()) {
         let side = match kind {
             RegionKind::Erosion => c.fill_side,
             RegionKind::Dilation => c.fill_side.opposite(),
@@ -1126,9 +1650,11 @@ pub(crate) fn region_loops<'w>(
             raw_offset: true,
             ..*base
         };
+        marks.clear();
         {
             let mut band = Band::new(params, left, right, scratch, sink);
             band.suppress_finish = true;
+            band.inner_marks = Some(&mut *marks);
             band.run(c.els.iter().copied());
         }
         let raw: &BezPath = if side == StrokeSide::Left {
@@ -1137,11 +1663,21 @@ pub(crate) fn region_loops<'w>(
             right
         };
         dst.truncate(0);
+        cut_dst.truncate(0);
         if raw.elements().len() < 2 {
             continue;
         }
         dst.extend(raw.iter());
-        dst.close_path();
+        dst.close();
+        // The same loop with its inner corners cut, which is all there is
+        // to do where nothing else crosses. On the inside of a turn the
+        // path turns towards the offset.
+        if all_cut {
+            cut_dst.extend(raw.iter());
+            let toward = if side == StrokeSide::Left { -1.0 } else { 1.0 };
+            all_cut = cut_inner_corners(cut_dst, marks, toward, accuracy);
+            cut_dst.close();
+        }
         // Collapsed offset, where the width reaches the local thickness:
         // the loop degenerates to a tolerance-scale cluster, which
         // `offset_cubic`'s cusp handling can shatter into thousands of
@@ -1151,11 +1687,9 @@ pub(crate) fn region_loops<'w>(
         // cutter.
         if dst.control_box().size().max_side() <= fuzz {
             dst.truncate(0);
+            cut_dst.truncate(0);
         }
     }
-
-    // --- find every mutual and self intersection of the offsets ---
-    cut.collect(raws, accuracy);
 
     // Approximation error is subtracted from the `dist >= w` test so that a
     // legitimate boundary piece is never pruned. Below roughly twice the
@@ -1166,7 +1700,7 @@ pub(crate) fn region_loops<'w>(
     // boundary piece sits at `w` and still passes, while a fold-over piece
     // at a fraction of `w` is still rejected. At any width where the
     // subtraction leaves something meaningful this floor never binds.
-    let thresh = (width * (1.0 - PRUNE_SLACK) - 2.0 * base.tolerance - index.slack())
+    let thresh = (width * (1.0 - PRUNE_SLACK) - 2.0 * base.tolerance - slack)
         .max(0.25 * width)
         .max(0.0);
     let want_filled = kind == RegionKind::Erosion;
@@ -1186,8 +1720,45 @@ pub(crate) fn region_loops<'w>(
     cw.extend(contours.iter().map(|c| c.els.area() >= 0.0));
     let live = raws.iter().filter(|r| r.elements().len() >= 2).count();
     let cross_check = live >= 2;
+
+    // --- fast path: nothing cuts ---
+    // Validity flips only across an intersection, since segment joints are
+    // already piece boundaries. Where every inner corner could be cut and
+    // nothing crosses the loops that leaves, each loop is uniformly valid
+    // or invalid, so a few points settle it, tested against the contours
+    // themselves (see `CleanCheck`): no index is built, nothing is
+    // subdivided, pruned or stitched. Points can only disagree within the
+    // boundary band. When they do, or anything still crosses, the raw
+    // loops go through the full pipeline whole, crossings at the corners
+    // and all, which its pruning reads.
+    let settle = Settle {
+        contours,
+        kind,
+        thresh,
+        fuzz,
+        base,
+        accuracy,
+    };
+    if all_cut {
+        cut.collect(trimmed, accuracy, true);
+        if !cut.any_interior && settle.run(trimmed, cw, boxes, raw_boxes, keep, loops) {
+            drop_unresolvable(loops, fuzz, raw_index);
+            return loops.as_slice();
+        }
+    }
+
+    // --- find every mutual and self intersection of the offsets ---
+    cut.collect(raws, accuracy, false);
+    if !cut.any_interior && settle.run(raws, cw, boxes, raw_boxes, keep, loops) {
+        drop_unresolvable(loops, fuzz, raw_index);
+        return loops.as_slice();
+    }
+
+    // Everything from here on asks the indexes.
+    index.ensure(plan);
+    let index = &*index;
     if cross_check {
-        raw_index.rebuild(raws, index.slack(), fuzz);
+        raw_index.rebuild(raws, slack, fuzz);
     }
     let keep_at = |p: Point, owner: usize| {
         // Self-validity: outside the band of the piece's own contour, which
@@ -1222,58 +1793,14 @@ pub(crate) fn region_loops<'w>(
     // should be solid, or a spur outside one.
     // The first two samples settle the majority whenever they agree, which
     // is the overwhelmingly common case, so the third is only paid for on a
-    // piece that actually straddles a decision.
-    let keep_piece = |seg: &PathSeg, owner: usize| {
-        let first = keep_at(seg.eval(0.5), owner);
-        if keep_at(seg.eval(0.25), owner) == first {
-            return first;
+    // piece that actually straddles a decision. The first is the piece's
+    // middle, which the caller has asked already.
+    let keep_piece = |seg: &PathSeg, owner: usize, mid: bool| {
+        if keep_at(seg.eval(0.25), owner) == mid {
+            return mid;
         }
         keep_at(seg.eval(0.75), owner)
     };
-
-    // --- fast path: nothing cuts ---
-    // Validity flips only across an intersection, since segment joints are
-    // already piece boundaries. With no interior cuts every loop is
-    // uniformly valid or invalid, so classify each by a few midpoint
-    // samples and skip subdivision, per-piece pruning, and stitching.
-    // Samples can only disagree within the boundary band; fall back to the
-    // full pipeline when they do.
-    if !cut.any_interior {
-        keep.clear();
-        keep.resize(raws.len(), false);
-        let mut mixed = false;
-        for (ri, raw) in raws.iter().enumerate() {
-            let n = raw.segments().count();
-            if n == 0 {
-                continue;
-            }
-            let sample_ixs = [0, n / 2, n - 1];
-            let (mut valid, mut invalid) = (0usize, 0usize);
-            for (ix, seg) in raw.segments().enumerate() {
-                if sample_ixs.contains(&ix) {
-                    if keep_at(seg.eval(0.5), ri) {
-                        valid += 1;
-                    } else {
-                        invalid += 1;
-                    }
-                }
-            }
-            if invalid == 0 {
-                keep[ri] = substantial_loop(raw, accuracy);
-            } else if valid > 0 {
-                mixed = true;
-                break;
-            }
-        }
-        if !mixed {
-            loops.clear();
-            for (raw, _) in raws.iter_mut().zip(keep.iter()).filter(|(_, keep)| **keep) {
-                core::mem::swap(loops.push_new(), raw);
-            }
-            drop_unresolvable(loops, fuzz, raw_index);
-            return loops.as_slice();
-        }
-    }
 
     // --- cut, prune, stitch ---
     // A piece that leaves a crossing on the band side of the other strand
@@ -1313,17 +1840,222 @@ pub(crate) fn region_loops<'w>(
         !index.is_clear_of(foot, foot_r * foot_r, Some(owner))
             && *one_sided.get_or_init(|| index.bounds_fill_everywhere(cw))
     };
-    cut.materialize(want_filled, bounds_band, MAX_BAN_DEPTH * fuzz, pieces);
+    cut.materialize(want_filled, bounds_band, MAX_BAN_DEPTH * fuzz, pieces, runs);
+    // Validity only changes at a cut, and a run is a stretch of a loop with
+    // no cut inside, so its pieces stand or fall together. The middle of
+    // each is asked, and where they all agree, that is the answer for the
+    // run. Each piece used to be put to the test alone, at two or three
+    // points, to catch one whose validity changes inside it, and most of
+    // the construction's time went there. Here the neighbours do that job.
+    // The cut set is not complete (see `keep_piece`), so a run can still
+    // hold such a piece. Its pieces then disagree, and each is tested
+    // alone as before, from the answer it has already given.
+    //
+    // Every piece has to be asked. On a glyph stroked far wider than its
+    // stems, a long piece between two valid neighbours was itself valid
+    // for a quarter of its length only, and asking a few pieces of the run
+    // kept it. A piece a crossing bans is dropped whatever it would say,
+    // so it is not asked, and has no say on its run.
     kept.clear();
-    kept.extend(
-        pieces.iter().map(|&(owner, seg, banned)| {
-            (!banned && keep_piece(&seg, owner)).then_some((owner, seg))
-        }),
-    );
+    let mut from = 0;
+    while from < pieces.len() {
+        let mut to = from + 1;
+        while to < pieces.len() && runs[to] == runs[from] {
+            to += 1;
+        }
+        // A piece alone between two cuts, as nearly all are where an
+        // outline is cut to shreds.
+        if to - from == 1 {
+            let (owner, seg, banned) = pieces[from];
+            let keep = !banned && keep_piece(&seg, owner, keep_at(seg.eval(0.5), owner));
+            kept.push(keep.then_some((owner, seg)));
+            from = to;
+            continue;
+        }
+        mids.clear();
+        mids.extend(
+            pieces[from..to]
+                .iter()
+                .map(|&(owner, seg, banned)| !banned && keep_at(seg.eval(0.5), owner)),
+        );
+        let mut asked = pieces[from..to]
+            .iter()
+            .zip(mids.iter())
+            .filter(|((_, _, banned), _)| !banned)
+            .map(|(_, &mid)| mid);
+        let agreed = match (asked.next(), asked.next()) {
+            (Some(first), Some(second)) => first == second && asked.all(|mid| mid == first),
+            _ => false,
+        };
+        for (&(owner, seg, banned), &mid) in pieces[from..to].iter().zip(mids.iter()) {
+            let keep = !banned
+                && if agreed {
+                    mid
+                } else {
+                    keep_piece(&seg, owner, mid)
+                };
+            kept.push(keep.then_some((owner, seg)));
+        }
+        from = to;
+    }
 
-    stitch(kept, accuracy, width, stitch_work, loops);
+    stitch(kept, runs, accuracy, width, stitch_work, loops);
     drop_unresolvable(loops, fuzz, raw_index);
     loops.as_slice()
+}
+
+/// Cut a raw offset at its inner corners, where it is plain how.
+///
+/// On the inside of a turn the offsets of the two segments cross, and the
+/// raw offset runs on past the crossing to each one's end, with a line
+/// between the ends: a small loop that lies inside the band. The search
+/// for intersections finds that crossing, and the pruning drops the loop,
+/// but any crossing at all sends the whole construction down its slow
+/// path, and nearly every outline with a corner has one of these.
+///
+/// So where the last piece of one offset crosses the first piece of the
+/// next exactly once, the corner is cut right there: both pieces end at
+/// the crossing and the line between them goes. Nothing is lost by it.
+/// The loop lies within the band, so whatever else crosses it is inside
+/// the band on both sides of the crossing, and that crossing decides
+/// nothing. A corner whose crossing lies further back, as when an edge is
+/// shorter than the offset eats, stays as it is, for the search and the
+/// pruning to settle.
+///
+/// The offsets must also turn at their crossing the way the path turns at
+/// the corner: towards the side the offset is on, which `toward` gives as
+/// the sign of that turn. Where the width passes half the local
+/// thickness, the offsets of two sides swap places, and they can cross
+/// beside a corner turning the other way. Cutting there would leave a
+/// loop that runs inside out, with nothing left crossing it to show for
+/// it; left alone, its crossings tell the pruning which side is band.
+///
+/// `marks` are the connecting lines' indices in `raw`, an open run that
+/// is about to be closed, in rising order. Returns whether every corner
+/// was cut. A joint that got no join need not be: its offsets only cross
+/// on the inside of what little it turns.
+///
+/// The lines of the corners cut are taken out of `raw` together at the
+/// end. Taking each out as it was cut moved the rest of the loop down
+/// every time, and the cost of a clean outline grew with the square of its
+/// corners: 0.24 µs a corner for a star of 250 and 6.3 µs for one of
+/// 16,000, a tenth of a second in all. `marks` is used up.
+#[inline(never)]
+fn cut_inner_corners(raw: &mut BezPath, marks: &mut [u32], toward: f64, accuracy: f64) -> bool {
+    /// In place of a mark whose line stays.
+    const STAYS: u32 = u32::MAX;
+    // Last corner first: each cut reads the pieces before it, which no
+    // later cut has touched.
+    for i in (0..marks.len()).rev() {
+        let healed = marks[i] & crate::expand::HEALED != 0;
+        let at = (marks[i] & !crate::expand::HEALED) as usize;
+        // The piece after the corner follows its line, or the lines of
+        // the corners right after it that are cut already.
+        let mut next = at + 1;
+        for &gone in &marks[i + 1..] {
+            if gone as usize != next {
+                break;
+            }
+            next += 1;
+        }
+        match cut_inner_corner(raw, at, next, toward, accuracy) {
+            Some(true) => marks[i] = at as u32,
+            Some(false) => marks[i] = STAYS,
+            None if healed => marks[i] = STAYS,
+            // One corner left as it is, and the loop goes through the
+            // full construction uncut.
+            None => return false,
+        }
+    }
+    let mut gone = marks
+        .iter()
+        .filter(|&&m| m != STAYS)
+        .map(|&m| m as usize)
+        .peekable();
+    let Some(&first) = gone.peek() else {
+        return true;
+    };
+    let els = raw.elements_mut();
+    let mut len = first;
+    for at in first..els.len() {
+        if gone.next_if_eq(&at).is_none() {
+            els[len] = els[at];
+            len += 1;
+        }
+    }
+    raw.truncate(len);
+    true
+}
+
+/// Cut `raw` at the inner corner whose connecting line is element `c`, if
+/// it can be cut there (see [`cut_inner_corners`]). `after` is the element
+/// that follows the line.
+///
+/// The pieces on either side then end at the crossing. `Some(true)` leaves
+/// the line itself for the caller to take out. At the seam of the loop the
+/// line is its last element and goes here, which is `Some(false)`.
+fn cut_inner_corner(
+    raw: &mut BezPath,
+    c: usize,
+    after: usize,
+    toward: f64,
+    accuracy: f64,
+) -> Option<bool> {
+    let els = raw.elements();
+    let n = els.len();
+    // The offset before the corner ends with element `c - 1`. The one
+    // after starts with the element after the line, or, at the seam of
+    // the loop, with its first.
+    let seam = c + 1 == n;
+    let next = if seam { 1 } else { after };
+    if c < 2 || next >= n || (seam && c <= 2) {
+        return None;
+    }
+    let (Some(from), PathEl::LineTo(to)) = (els[c - 2].end_point(), els[c]) else {
+        return None;
+    };
+    let a = crate::expand::seg_from(from, els[c - 1])?;
+    let b = crate::expand::seg_from(to, els[next])?;
+    let (ta, tb) = corner_crossing(&a, &b, accuracy)?;
+    if split::deriv(&a, ta).cross(split::deriv(&b, tb)) * toward <= 0.0 {
+        return None;
+    }
+    let before = a.subsegment(0.0..ta);
+    let corner = before.end();
+    let els = raw.elements_mut();
+    els[c - 1] = crate::expand::seg_el(&before);
+    els[next] = crate::expand::seg_el(&b.subsegment(tb..1.0));
+    if seam {
+        els[0] = PathEl::MoveTo(corner);
+        raw.truncate(n - 1);
+    }
+    Some(!seam)
+}
+
+/// Where `a`, the last piece of an offset before an inner corner, crosses
+/// `b`, the first piece of the offset after it, if they cross once and
+/// neither is used up by it.
+fn corner_crossing(a: &PathSeg, b: &PathSeg, accuracy: f64) -> Option<(f64, f64)> {
+    let (ta, tb) = match (a, b) {
+        (PathSeg::Line(a), PathSeg::Line(b)) => {
+            let (u, v) = (a.p1 - a.p0, b.p1 - b.p0);
+            let det = u.cross(v);
+            if det == 0.0 {
+                return None;
+            }
+            let w = b.p0 - a.p0;
+            (w.cross(v) / det, w.cross(u) / det)
+        }
+        _ => {
+            let hits = split::segment_pair_params(a, b, false, false, accuracy);
+            let &[(ta, tb)] = hits.as_slice() else {
+                return None;
+            };
+            split::polish_crossing(a, ta, b, tb)
+        }
+    };
+    let inside = |t: f64| t > split::T_EPS && t < 1.0 - split::T_EPS;
+    (inside(ta) && inside(tb)).then_some((ta, tb))
 }
 
 /// Working storage of the region construction. `AlignedStrokeCtx` keeps it,
@@ -1334,14 +2066,27 @@ pub(crate) fn region_loops<'w>(
 pub(crate) struct RegionWork {
     /// The raw offset loops, one per contour of the current call.
     raws: Vec<BezPath>,
+    /// The raw offset loops again, with their inner corners cut.
+    trimmed: Vec<BezPath>,
+    /// The inner corners of the raw offset being built: see
+    /// [`cut_inner_corners`].
+    marks: Vec<u32>,
     cut: CutSegs,
     raw_index: RawIndex,
     /// Per contour, whether it runs clockwise.
     cw: Vec<bool>,
+    /// The control boxes of the contours and of the raw loops, for
+    /// [`CleanCheck`].
+    boxes: Vec<Rect>,
+    raw_boxes: Vec<Rect>,
     /// Per raw loop, whether the fast path keeps it.
     keep: Vec<bool>,
     /// The pieces of the raw loops, and those that survive pruning.
     pieces: Vec<(usize, PathSeg, bool)>,
+    /// Per piece, the run it belongs to: see [`CutSegs::materialize`].
+    runs: Vec<u32>,
+    /// Whether each piece of the run in hand is valid at its middle.
+    mids: Vec<bool>,
     kept: Vec<Option<(usize, PathSeg)>>,
     stitch_work: StitchWork,
     /// The boundary loops found.
@@ -1467,7 +2212,7 @@ struct CutSegs {
     owner: Vec<usize>,
     /// Per loop, the range of `segs` it owns.
     ranges: Vec<(usize, usize)>,
-    /// Per segment, its exact box.
+    /// Per segment, the box of its control points.
     bboxes: Vec<Rect>,
     /// Every cut as `(segment, t)`, in no particular order.
     cuts: Vec<(u32, f64)>,
@@ -1490,7 +2235,11 @@ struct CutSegs {
 impl CutSegs {
     /// Collect the segments of `raws` and every cut between them. Keeps the
     /// storage.
-    fn collect(&mut self, raws: &[BezPath], accuracy: f64) {
+    ///
+    /// A `probe` only asks whether anything cuts a segment's interior, and
+    /// stops testing once something does: the cuts it leaves are not all
+    /// of them.
+    fn collect(&mut self, raws: &[BezPath], accuracy: f64, probe: bool) {
         let CutSegs {
             segs,
             owner,
@@ -1515,7 +2264,7 @@ impl CutSegs {
             ranges.push((start, segs.len()));
         }
         bboxes.clear();
-        bboxes.extend(segs.iter().map(kurbo::ParamCurveExtrema::bounding_box));
+        bboxes.extend(segs.iter().map(crate::clip::control_box));
         cuts.clear();
         crossings.clear();
         *any_interior = false;
@@ -1525,6 +2274,9 @@ impl CutSegs {
         };
 
         for (i, seg) in segs.iter().enumerate() {
+            if probe && *any_interior {
+                break;
+            }
             let selfs = split::segment_self_intersection_params(seg, accuracy);
             for pair in selfs.chunks_exact(2) {
                 let (ta, tb) = (pair[0], pair[1]);
@@ -1540,6 +2292,9 @@ impl CutSegs {
             |i| bboxes[i],
             accuracy,
             |i, j| {
+                if probe && *any_interior {
+                    return;
+                }
                 let same = owner[i] == owner[j];
                 let (lo, hi) = ranges[owner[i]];
                 let next = same && j == i + 1;
@@ -1576,6 +2331,7 @@ impl CutSegs {
         bounds_band: impl Fn(Point, Vec2, usize) -> bool,
         max_depth: f64,
         out: &mut Vec<(usize, PathSeg, bool)>,
+        runs: &mut Vec<u32>,
     ) {
         // The crossings as `(segment, t, sin)`. There is one entry for each
         // strand that crosses another where the other bounds the band. It
@@ -1620,10 +2376,23 @@ impl CutSegs {
         sides.sort_unstable_by_key(|&(seg, _, _)| seg);
         let (mut cuts, mut sides) = (cuts.as_slice(), sides.as_slice());
         out.clear();
+        runs.clear();
+        // A run is a stretch of one loop between two cuts: the pieces that
+        // nothing crosses between them. The first piece of a loop starts
+        // one, and so does every piece that starts at a cut, be it inside
+        // a segment or on a joint.
+        let mut run = 0u32;
+        let mut cut_at_end = false;
         for (i, seg) in segs.iter().enumerate() {
             let i = i as u32;
             let here = take_run(&mut cuts, i, |&(s, _)| s);
             let crossed = take_run(&mut sides, i, |&(s, _, _)| s);
+            let cut_at_start = here.iter().any(|&(_, t)| t <= split::T_EPS);
+            let new_loop = i == 0 || owner[i as usize] != owner[i as usize - 1];
+            if new_loop || cut_at_start || cut_at_end {
+                run += 1;
+            }
+            cut_at_end = here.iter().any(|&(_, t)| t >= 1.0 - split::T_EPS);
             ts.clear();
             ts.extend(here.iter().map(|&(_, t)| t));
             split::clean_cuts(ts);
@@ -1635,6 +2404,11 @@ impl CutSegs {
                     .iter()
                     .map(|&piece| (owner[i as usize], piece, false)),
             );
+            // Each cut inside the segment ends a run.
+            for k in 0..pieces.len() as u32 {
+                runs.push(run + k);
+            }
+            run += pieces.len().saturating_sub(1) as u32;
             // `ts` holds the cleaned cuts, sorted. Piece `k` runs from cut
             // `k - 1` to cut `k`, and the segment's ends stand in before the
             // first cut and after the last.
@@ -1744,6 +2518,7 @@ const MAX_BRIDGE: f64 = 8.0;
 /// nearer and the loop closes.
 fn stitch(
     kept: &[Option<(usize, PathSeg)>],
+    runs: &[u32],
     accuracy: f64,
     width: f64,
     work: &mut StitchWork,
@@ -1785,10 +2560,21 @@ fn stitch(
     // match, preferring the lowest index among valid candidates. Bridges
     // reach further, through a grid keyed at the band width, searched ring
     // by ring outwards until no nearer start can remain.
-    starts.rebuild(kept, eps);
+    //
+    // Most steps of the walk need neither. Within a run, the stretch of a
+    // loop between two cuts, a piece is followed by the next one, which
+    // starts where it ends: nothing crosses there for the walk to hand
+    // over to. So each grid is only built when the walk first comes to a
+    // cut, or to a gap.
+    //
+    // Following the run is also the exact step, and the lookup is not. The
+    // match radius can be longer than a piece, and the lookup takes the
+    // lowest index within it. Where the last piece before a crossing was
+    // shorter than the radius, the walk handed over one piece early and
+    // drew the other strand from there: a 51-unit edge of a rectangle
+    // ended 1.3 units off its corner with a circle.
     let bridge_cell = width.max(eps);
-    bridge_cells.rebuild(kept, bridge_cell);
-    let near = NearestStart::new(kept, bridge_cells, bridge_cell, max_bridge);
+    let (mut have_starts, mut have_bridges) = (false, false);
 
     let mut scan = 0usize;
     loop {
@@ -1803,17 +2589,30 @@ fn stitch(
         let start = scan;
         let first_pt = kept[start].unwrap().1.start();
         let path = loops.push_new();
-        path.move_to(first_pt);
+        path.start_at(first_pt);
         let mut cur = start;
         loop {
             used[cur] = true;
             let (_, seg) = kept[cur].unwrap();
             split::append_seg(path, seg);
             let end = seg.end();
-            // A survivor continuing from this exact point (any contour).
+            // Inside a run, the piece that follows.
+            let follows = cur + 1 < n
+                && !used[cur + 1]
+                && runs[cur + 1] == runs[cur]
+                && kept[cur + 1].is_some_and(|(_, s)| (s.start() - end).hypot() <= eps);
+            // At a cut, a survivor continuing from this exact point (any
+            // contour).
+            let mut next: Option<usize> = follows.then_some(cur + 1);
+            if !follows && !have_starts {
+                starts.rebuild(kept, eps);
+                have_starts = true;
+            }
             let (kx, ky) = cell_of(end, eps);
-            let mut next: Option<usize> = None;
             for dx in -1..=1 {
+                if follows {
+                    break;
+                }
                 for dy in -1..=1 {
                     // Saturating: a coordinate far enough out of range that
                     // its cell index pins to the end of `i64` would
@@ -1834,7 +2633,7 @@ fn stitch(
             if (end - first_pt).hypot() <= eps
                 && (next.is_none() || {
                     let mut closed = path.clone();
-                    closed.close_path();
+                    closed.close();
                     substantial_loop(&closed, accuracy)
                 })
             {
@@ -1844,6 +2643,11 @@ fn stitch(
                 // Otherwise the nearest survivor, bridged, unless the loop's
                 // own start is nearer.
                 let home = (first_pt - end).hypot();
+                if !have_bridges {
+                    bridge_cells.rebuild(kept, bridge_cell);
+                    have_bridges = true;
+                }
+                let near = NearestStart::new(kept, bridge_cells, bridge_cell, max_bridge);
                 next = near.nearest(end, used, home);
             }
             let Some(k) = next else { break };
@@ -1854,11 +2658,11 @@ fn stitch(
                     // Too far to be dropped join geometry; leave the hole.
                     break;
                 }
-                path.line_to(s);
+                path.line(s);
             }
             cur = k;
         }
-        path.close_path();
+        path.close();
         // Drop slivers: at exactly the saturation width the erosion collapses
         // to a near-zero-area curve, which paints nothing but costs segments.
         if !substantial_loop(path, accuracy) {
@@ -2077,7 +2881,22 @@ mod tests {
     }
 
     fn loops_for(path: &BezPath, fill_side: StrokeSide, kind: RegionKind, w: f64) -> Vec<BezPath> {
-        let index = SourceIndex::new(path, 1e-3, w);
+        // Wound so the fill is on the right, as `stroke_aligned` passes it.
+        let contours = [if fill_side == StrokeSide::Left {
+            path.reverse_subpaths()
+        } else {
+            path.clone()
+        }];
+        let base = base_params(1e-3);
+        let plan = IndexPlan {
+            contours: &contours,
+            flat_tol: 1e-3,
+            join: base.join,
+            miter_limit: base.miter_limit,
+            join_thresh: base.join_thresh,
+            reach: w,
+        };
+        let mut index = SourceIndex::default();
         let (mut l, mut r, mut s, mut sink) = (
             BezPath::new(),
             BezPath::new(),
@@ -2085,21 +2904,12 @@ mod tests {
             BezPath::new(),
         );
         let specs = [ContourSpec {
-            els: path.elements(),
-            fill_side,
+            els: contours[0].elements(),
+            fill_side: StrokeSide::Right,
         }];
         let mut work = RegionWork::default();
         region_loops(
-            &specs,
-            kind,
-            &index,
-            w,
-            &base_params(1e-3),
-            1e-3,
-            &mut l,
-            &mut r,
-            &mut s,
-            &mut sink,
+            &specs, kind, &mut index, &plan, w, &base, 1e-3, &mut l, &mut r, &mut s, &mut sink,
             &mut work,
         )
         .to_vec()

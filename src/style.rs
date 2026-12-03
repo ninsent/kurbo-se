@@ -52,6 +52,36 @@ pub enum StrokeSide {
     Right,
 }
 
+/// The most dashes one stroke is cut into.
+///
+/// The dashes are counted before any is made: the length of the path, all
+/// its subpaths together, over the length the pattern repeats at, times the
+/// dashes in one repeat. Zero-length dashes count. A stroke that would have
+/// more renders solid, as it does with a pattern that cannot be used.
+///
+/// Every dash is an outline of its own, a few hundred bytes and a fraction
+/// of a microsecond, and a short enough pattern asks for any number of
+/// them: one a millionth of a unit long on a path a thousand units long,
+/// for a thousand million. At the ceiling a stroke takes tens of
+/// milliseconds and tens of megabytes. Dashes so many are too fine to tell
+/// from a solid line unless a few hundred thousand pixels of the path are
+/// in view. A path that really has more can be stroked a part at a time.
+///
+/// ```
+/// use kurbo_se::kurbo::Line;
+/// use kurbo_se::{DashStyle, StrokeStyle, stroke_aligned};
+///
+/// let line = Line::new((0.0, 0.0), (1000.0, 0.0));
+/// let solid = StrokeStyle::new(4.0);
+/// // Half a million dashes, were they cut.
+/// let dashed = solid.clone().with_dash(DashStyle::new(0.001, 0.001));
+/// assert_eq!(
+///     stroke_aligned(line, &dashed, 0.1),
+///     stroke_aligned(line, &solid, 0.1)
+/// );
+/// ```
+pub const MAX_DASHES: usize = 100_000;
+
 /// Dash configuration for [`StrokeStyle`].
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -64,7 +94,8 @@ pub struct DashStyle {
     ///
     /// Entries must be finite and `>= 0` with a positive sum. Patterns that
     /// violate this render solid; kurbo's raw `dash` would panic or hang on
-    /// them.
+    /// them. So does a pattern that would cut the path into more than
+    /// [`MAX_DASHES`] dashes.
     pub pattern: Dashes,
     /// Phase shift into the pattern, in path-length units. Any finite value;
     /// normalized like SVG's `stroke-dashoffset` (negative values wrap).
@@ -79,9 +110,16 @@ pub struct DashStyle {
     /// Near a corner, a dash edge turns with the corner: it is a straight
     /// cut across the stroke that pivots on the corner's inner point, so
     /// the dash stays a stretch of the solid stroke as the offset moves.
-    /// There a square cap extends the dash along the stroke, and a round
-    /// one turns with the cut. Square dots turn with the path through a
-    /// corner too.
+    /// A square cap is the stroke's own extension there, as it is
+    /// everywhere: the dash reaches half a width further along the path at
+    /// each end, round curves and corners, and ends butt. On a straight
+    /// stretch that is the usual square cap. A round cap near a corner is
+    /// the usual half circle about the stroke's middle, turned with the
+    /// cut. On a centered stroke a round-capped dash keeps its round
+    /// ends through every corner instead: a miter grows out of the round
+    /// join as the dash's edges leave the corner behind, and the cap stops
+    /// at a bevel's edge. Either way the dash stays inside the solid
+    /// stroke. Square dots turn with the path through a corner too.
     ///
     /// Known limitation: a pattern whose single dash swallows an entire
     /// closed contour (dash length ≥ perimeter, zero gap) expands as an

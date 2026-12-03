@@ -108,7 +108,9 @@ mod buckets;
 mod clip;
 mod ctx;
 mod dash;
+mod dasher;
 mod expand;
+mod fit;
 mod math;
 mod normalize;
 mod orient;
@@ -121,7 +123,8 @@ pub use ctx::{
     stroke_aligned_with,
 };
 pub use style::{
-    DashStyle, StrokeAlignment, StrokeSide, StrokeStyle, miter_angle_to_limit, miter_limit_to_angle,
+    DashStyle, MAX_DASHES, StrokeAlignment, StrokeSide, StrokeStyle, miter_angle_to_limit,
+    miter_limit_to_angle,
 };
 
 // Convenience re-exports of the kurbo types used in this crate's public API.

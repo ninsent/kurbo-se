@@ -9,8 +9,8 @@ use kurbo_se::kurbo::{
     self, BezPath, Cap, Circle, Join, ParamCurve, PathEl, PathSeg, Rect, Shape, Vec2,
 };
 use kurbo_se::{
-    DashStyle, StrokeAlignment, StrokeSide, StrokeStyle, analyze_subpaths, miter_angle_to_limit,
-    stroke_aligned,
+    AlignedStrokeCtx, DashStyle, StrokeAlignment, StrokeSide, StrokeStyle, analyze_subpaths,
+    miter_angle_to_limit, stroke_aligned_with,
 };
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use parley::{FontContext, FontFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
@@ -141,6 +141,31 @@ struct JoinDto {
     fell_back: bool,
 }
 
+thread_local! {
+    /// The context every stroke here goes through. The page strokes the
+    /// same path again and again, as a dash offset is animated or a slider
+    /// is dragged, and a kept context holds on to what does not change
+    /// between two such strokes: its buffers, the fill that masks
+    /// one-sided dashes, the measures of the path's curves and the fitted
+    /// offsets of its long gentle ones. A context made afresh for every
+    /// call starts from nothing each frame. The outline is the same either
+    /// way.
+    static STROKE_CX: RefCell<AlignedStrokeCtx> = RefCell::new(AlignedStrokeCtx::new());
+}
+
+/// Stroke `path` through the kept context, and give `read` the outline.
+fn with_stroke<T>(
+    path: &BezPath,
+    style: &StrokeStyle,
+    tolerance: f64,
+    read: impl FnOnce(&BezPath) -> T,
+) -> T {
+    STROKE_CX.with(|cx| {
+        let mut cx = cx.borrow_mut();
+        read(stroke_aligned_with(path, style, tolerance, &mut cx))
+    })
+}
+
 fn parse_inputs(path_d: &str, style_json: &str) -> Result<(BezPath, StrokeStyle), String> {
     let path = BezPath::from_svg(path_d).map_err(|e| format!("path: {e}"))?;
     let dto: StyleDto = serde_json::from_str(style_json).map_err(|e| format!("style: {e}"))?;
@@ -151,7 +176,7 @@ fn parse_inputs(path_d: &str, style_json: &str) -> Result<(BezPath, StrokeStyle)
 #[wasm_bindgen]
 pub fn expand_stroke(path_d: &str, style_json: &str, tolerance: f64) -> String {
     match parse_inputs(path_d, style_json) {
-        Ok((path, style)) => stroke_aligned(&path, &style, tolerance).to_svg(),
+        Ok((path, style)) => with_stroke(&path, &style, tolerance, BezPath::to_svg),
         Err(_) => String::new(),
     }
 }
@@ -174,7 +199,9 @@ pub fn expand_stroke_debug(path_d: &str, style_json: &str, tolerance: f64) -> St
             .unwrap();
         }
     };
-    let out = stroke_aligned(&path, &style, tolerance);
+    let (output_d, output_segs) = with_stroke(&path, &style, tolerance, |out| {
+        (out.to_svg(), out.segments().count())
+    });
     let subpaths = analyze_subpaths(&path, &style, tolerance)
         .into_iter()
         .map(|i| SubpathDto {
@@ -192,11 +219,11 @@ pub fn expand_stroke_debug(path_d: &str, style_json: &str, tolerance: f64) -> St
         .collect();
     let joins = corner_joins(&path, style.miter_angle);
     let debug = DebugOut {
-        output_d: out.to_svg(),
+        output_d,
         subpaths,
         joins,
         input_segs: path.segments().count(),
-        output_segs: out.segments().count(),
+        output_segs,
         miter_limit: miter_angle_to_limit(style.miter_angle),
         error: None,
     };

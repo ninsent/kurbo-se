@@ -74,6 +74,18 @@ pub(crate) fn asin(x: f64) -> f64 {
 }
 
 #[inline]
+pub(crate) fn acos(x: f64) -> f64 {
+    #[cfg(all(feature = "std", not(feature = "libm")))]
+    {
+        x.acos()
+    }
+    #[cfg(any(not(feature = "std"), feature = "libm"))]
+    {
+        libm::acos(x)
+    }
+}
+
+#[inline]
 pub(crate) fn atan2(y: f64, x: f64) -> f64 {
     #[cfg(all(feature = "std", not(feature = "libm")))]
     {

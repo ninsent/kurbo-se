@@ -21,6 +21,7 @@
 //! has fewer artifacts than the unsplit band and never panics. Tangential
 //! touches are ignored on purpose, since they do not flip sides.
 
+use crate::expand::Draw;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -199,7 +200,10 @@ pub(crate) fn split_self_intersections(
     // Precomputed boxes. Rejecting a pair here avoids both the
     // intersection search and its allocation, which dominate on
     // many-segment paths.
-    let bboxes: Vec<kurbo::Rect> = segs.iter().map(ParamCurveExtrema::bounding_box).collect();
+    // Boxes of the control points: a little loose, and far cheaper than
+    // solving every curve for its extremes. The search tightens them where
+    // two overlap.
+    let bboxes: Vec<kurbo::Rect> = segs.iter().map(crate::clip::control_box).collect();
 
     let mut push_crossing = |cuts: &mut Vec<Cut>, a: (usize, f64), b: (usize, f64)| {
         let id = n_crossings;
@@ -295,13 +299,13 @@ pub(crate) fn split_self_intersections(
                 0.0
             };
             cur = BezPath::new();
-            cur.move_to(seg.eval(t));
+            cur.start_at(seg.eval(t));
             t0 = t;
             cut_ix += 1;
         }
         if t0 < 1.0 - T_EPS {
             if cur.elements().is_empty() {
-                cur.move_to(seg.eval(t0));
+                cur.start_at(seg.eval(t0));
             }
             append_seg(&mut cur, seg.subsegment(t0..1.0));
         }
@@ -319,7 +323,7 @@ pub(crate) fn split_self_intersections(
         if !matches!(first.els.elements().first(), Some(PathEl::MoveTo(_))) {
             let start = crate::normalize::start_point(subpath);
             let mut with_move = BezPath::new();
-            with_move.move_to(start);
+            with_move.start_at(start);
             with_move.extend(first.els.iter());
             first.els = with_move;
         }
@@ -404,7 +408,7 @@ pub(crate) fn split_self_intersections(
         let is_leftover = pix == pieces.len() - 1 && arcs.last().unwrap().end_crossing.is_none();
         let piece_closed = if is_leftover { closed } else { true };
         if piece_closed {
-            els.close_path();
+            els.close();
         }
         out.pieces.push(SplitPiece {
             els,
@@ -437,6 +441,20 @@ pub(crate) fn segment_self_intersection_params(seg: &PathSeg, accuracy: f64) -> 
     out
 }
 
+/// Whether `seg` never runs backwards along `dir`: every leg of its control
+/// polygon points along it or across it, and its chord along it. Its
+/// derivative lies among those legs, so the curve's position along `dir`
+/// only ever grows, and no two of its points share one.
+fn runs_one_way(seg: &PathSeg, dir: Vec2) -> bool {
+    let ok = |v: Vec2| v.dot(dir) >= 0.0;
+    (seg.end() - seg.start()).dot(dir) > 0.0
+        && match *seg {
+            PathSeg::Line(_) => true,
+            PathSeg::Quad(q) => ok(q.p1 - q.p0) && ok(q.p2 - q.p1),
+            PathSeg::Cubic(c) => ok(c.p1 - c.p0) && ok(c.p2 - c.p1) && ok(c.p3 - c.p2),
+        }
+}
+
 /// Intersection parameters of two segments.
 ///
 /// `next` marks `end(a) = start(b)` adjacency; `wrap` marks
@@ -455,12 +473,14 @@ pub(crate) fn segment_pair_params(
     pair_params(a, b, None, next, wrap, accuracy)
 }
 
-/// [`segment_pair_params`] for a caller that already has the exact boxes of
-/// both segments, from `ParamCurveExtrema::bounding_box`, as the broad
-/// phase does.
+/// [`segment_pair_params`] for a caller that already has a box around each
+/// segment, as the broad phase does: the box of its control points, which
+/// costs a few comparisons where the exact box costs a solve.
 ///
-/// The search starts from those boxes instead of solving for them again.
-/// They are the boxes it would solve for, so the result is the same. Most
+/// The search starts from those boxes instead of solving for exact ones.
+/// Any box that holds its segment will do: a looser one only lets the
+/// search take a step further before it finds the segments apart, and
+/// every step after the first works from exact boxes of its own. Most
 /// pairs the broad phase passes are settled by the first step, so those
 /// two solves were most of the search's cost. An adjacent pair, `next` or
 /// `wrap`, is searched over a trimmed domain that the boxes of the whole
@@ -472,12 +492,14 @@ pub(crate) fn segment_pair_params_boxed(
     wrap: bool,
     accuracy: f64,
 ) -> Vec<(f64, f64)> {
-    // Any other box would change where the search goes, and so its result.
-    // The check compares bits, so a `NaN` box matches itself.
-    let same = |r: Rect, s: Rect| {
-        [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits) == [s.x0, s.y0, s.x1, s.y1].map(f64::to_bits)
+    // A box that left part of its segment out could hide a crossing.
+    let holds = |outer: Rect, seg: &PathSeg| {
+        let inner = seg.bounding_box();
+        let slack = 1e-9 * (1.0 + inner.width().max(inner.height()));
+        !inner.is_finite()
+            || outer.inflate(slack, slack).union(inner) == outer.inflate(slack, slack)
     };
-    debug_assert!(same(a_box, a.bounding_box()) && same(b_box, b.bounding_box()));
+    debug_assert!(holds(a_box, a) && holds(b_box, b));
     pair_params(a, b, Some((a_box, b_box)), next, wrap, accuracy)
 }
 
@@ -489,6 +511,16 @@ fn pair_params(
     wrap: bool,
     accuracy: f64,
 ) -> Vec<(f64, f64)> {
+    // Two segments that share one end and both run one way along the sum
+    // of their chords make a curve that never comes back on itself, so
+    // they meet at that end and nowhere else. That settles nearly every
+    // pair of neighbours along an outline for a few dot products.
+    if next != wrap {
+        let along = (a.end() - a.start()) + (b.end() - b.start());
+        if runs_one_way(a, along) && runs_one_way(b, along) {
+            return Vec::new();
+        }
+    }
     let ar = (
         if wrap { ADJ_TRIM } else { 0.0 },
         if next { 1.0 - ADJ_TRIM } else { 1.0 },
@@ -535,15 +567,6 @@ fn pair_params(
     out
 }
 
-/// Subdivide a segment at the given parameters, which are sorted and
-/// deduplicated in place. Interior cuts only.
-pub(crate) fn subdivide_at(seg: &PathSeg, ts: &mut Vec<f64>) -> Vec<PathSeg> {
-    clean_cuts(ts);
-    let mut out = Vec::with_capacity(ts.len() + 1);
-    subdivide_into(seg, ts, &mut out);
-    out
-}
-
 /// Keep the interior cuts of `ts`, sorted. A cut closer than [`DEDUP_EPS`]
 /// to the last one kept is dropped.
 pub(crate) fn clean_cuts(ts: &mut Vec<f64>) {
@@ -567,12 +590,12 @@ pub(crate) fn subdivide_into(seg: &PathSeg, ts: &[f64], out: &mut Vec<PathSeg>) 
 /// it is empty.
 pub(crate) fn append_seg(path: &mut BezPath, seg: PathSeg) {
     if path.elements().is_empty() {
-        path.move_to(seg.start());
+        path.start_at(seg.start());
     }
     match seg {
-        PathSeg::Line(l) => path.line_to(l.p1),
-        PathSeg::Quad(q) => path.quad_to(q.p1, q.p2),
-        PathSeg::Cubic(c) => path.curve_to(c.p1, c.p2, c.p3),
+        PathSeg::Line(l) => path.line(l.p1),
+        PathSeg::Quad(q) => path.quad(q.p1, q.p2),
+        PathSeg::Cubic(c) => path.curve(c.p1, c.p2, c.p3),
     }
 }
 
@@ -602,6 +625,10 @@ fn point_line_dist(p: Point, a: Point, b: Point) -> f64 {
 /// trimmed off the domain, for the reason [`segment_pair_params`] gives.
 fn seg_self_intersections(seg: &PathSeg, accuracy: f64) -> Vec<(f64, f64)> {
     if !matches!(seg, PathSeg::Cubic(_)) {
+        return Vec::new();
+    }
+    // A cubic that runs one way along its chord has no loop.
+    if runs_one_way(seg, seg.end() - seg.start()) {
         return Vec::new();
     }
     let mut ts: Vec<f64> = seg.extrema().to_vec();
