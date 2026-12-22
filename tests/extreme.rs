@@ -845,3 +845,169 @@ fn a_stroke_is_dashed_up_to_the_ceiling() {
     assert!(pieces(under).abs_diff(under) <= 1, "{}", pieces(under));
     assert_eq!(pieces(kurbo_se::MAX_DASHES / 10 * 11), 1);
 }
+
+/// Whether an outline paints a point, under the nonzero rule. The outline
+/// is flattened first: a winding number counted on curves can miss.
+fn paints(out: &BezPath, p: Point) -> bool {
+    let mut flat = BezPath::new();
+    kurbo::flatten(out.iter(), 1e-3, |el| flat.push(el));
+    flat.winding(p) != 0
+}
+
+/// The share of a grid over both outlines that only one of them paints.
+fn painted_apart(a: &BezPath, b: &BezPath) -> f64 {
+    let bbox = a.bounding_box().union(b.bounding_box());
+    let (mut flat_a, mut flat_b) = (BezPath::new(), BezPath::new());
+    kurbo::flatten(a.iter(), 1e-2, |el| flat_a.push(el));
+    kurbo::flatten(b.iter(), 1e-2, |el| flat_b.push(el));
+    let n = 90;
+    let (mut either, mut one) = (0_u32, 0_u32);
+    for iy in 0..n {
+        for ix in 0..n {
+            let p = Point::new(
+                bbox.x0 + (f64::from(ix) + 0.371) / f64::from(n) * bbox.width(),
+                bbox.y0 + (f64::from(iy) + 0.371) / f64::from(n) * bbox.height(),
+            );
+            let (in_a, in_b) = (flat_a.winding(p) != 0, flat_b.winding(p) != 0);
+            either += u32::from(in_a || in_b);
+            one += u32::from(in_a != in_b);
+        }
+    }
+    f64::from(one) / f64::from(either.max(1))
+}
+
+/// The inside stroke of a curve's loop keeps its inner edge.
+///
+/// The loop of `M20,150 C200,20 0,20 180,150` is 4.6 wide. Its inner edge,
+/// the loop drawn in by the stroke's width, crosses itself at the foot of
+/// the loop, and is kept from there round. Since 0.13.2 kurbo can give that
+/// edge as one cubic, which crosses itself between its own ends, where
+/// nothing looked: the edge was dropped whole and the loop came out
+/// filled, 1 wide at a tolerance of 0.25. A stroke 0.05 wide did the same
+/// under kurbo 0.13.1, in 0.3.0.
+#[test]
+fn a_loops_inside_stroke_keeps_its_inner_edge() {
+    let path = BezPath::from_svg("M20,150 C200,20 0,20 180,150").unwrap();
+    for (width, tolerance) in [(1.0, 0.25), (1.0, 0.001), (0.05, 0.25), (0.05, 0.001)] {
+        let style = StrokeStyle::new(width).with_alignment(StrokeAlignment::Inside);
+        let out = stroke_aligned(&path, &style, tolerance);
+        // The middle of the loop, 2.3 from its edge on either side.
+        assert!(
+            !paints(&out, Point::new(100.0, 57.0)),
+            "the loop is filled at width {width}, tolerance {tolerance}"
+        );
+    }
+    // And the band is there: half a width in from the top of the loop.
+    let style = StrokeStyle::new(1.0).with_alignment(StrokeAlignment::Inside);
+    let out = stroke_aligned(&path, &style, 0.001);
+    assert!(paints(&out, Point::new(100.0, 53.0)));
+}
+
+/// A closed path in one dash is its solid stroke.
+///
+/// A dash longer than the path goes all the way round, which is what the
+/// last frame of a stroke drawing itself on looks like. In 0.2.2 and 0.3.0
+/// it came out wrong for every closed path: the dasher, as `kurbo::dash`
+/// does, closed such a dash before its last piece. Outside a rectangle
+/// that was no outline at all, inside and centered it filled the
+/// rectangle, and a circle had a chord for its last quarter.
+#[test]
+fn one_dash_all_the_way_round_is_the_solid_stroke() {
+    let star = {
+        let mut p = BezPath::new();
+        for k in 0..10 {
+            let a = f64::from(k) * std::f64::consts::PI / 5.0;
+            let r = if k % 2 == 0 { 80.0 } else { 40.0 };
+            let at = Point::new(100.0 + r * a.sin(), 100.0 - r * a.cos());
+            if k == 0 { p.move_to(at) } else { p.line_to(at) }
+        }
+        p.close_path();
+        p
+    };
+    let shapes = [
+        ("circle", Circle::new((100.0, 100.0), 60.0).to_path(0.1)),
+        (
+            "rectangle",
+            Rect::new(40.0, 80.0, 160.0, 140.0).to_path(0.1),
+        ),
+        (
+            "rounded rectangle",
+            kurbo::RoundedRect::new(40.0, 80.0, 160.0, 140.0, 12.0).to_path(0.1),
+        ),
+        ("star", star),
+    ];
+    for (name, path) in &shapes {
+        for alignment in [
+            StrokeAlignment::Center,
+            StrokeAlignment::Inside,
+            StrokeAlignment::Outside,
+        ] {
+            let solid = StrokeStyle::new(6.0).with_alignment(alignment);
+            let want = stroke_aligned(path, &solid, 0.05);
+            for cap in [kurbo::Cap::Butt, kurbo::Cap::Round, kurbo::Cap::Square] {
+                for (pattern, offset) in [([5000.0, 10.0], 0.0), ([5000.0, 5000.0], 7.3)] {
+                    let dash = kurbo_se::DashStyle::from_pattern(pattern)
+                        .with_offset(offset)
+                        .with_cap(cap);
+                    let out = stroke_aligned(path, &solid.clone().with_dash(dash), 0.05);
+                    let apart = painted_apart(&out, &want);
+                    assert!(
+                        apart < 0.002,
+                        "{name} {alignment:?} {cap:?} {pattern:?}: {:.1}% painted by one only",
+                        100.0 * apart
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A dash over an exact cusp has the cap round the tip on the side the
+/// solid stroke has it, and not on the other.
+///
+/// `M50,200 C200,50 0,50 250,200` stops at (112.5, 87.5) and turns back.
+/// Which way an offset swings round such a point is not in the curve, and
+/// kurbo decides it by rounding: for the whole curve one way, for a piece
+/// of it either way, differently in 0.13.1 and 0.13.2. The solid stroke
+/// inside has a cap over the tip and the one outside has none. Under
+/// 0.13.1 a dash over the cusp had the cap on both sides, and under 0.13.2
+/// on the wrong one.
+#[test]
+fn a_dash_over_a_cusp_caps_the_tip_as_the_solid_stroke_does() {
+    let path = BezPath::from_svg("M50,200 C200,50 0,50 250,200").unwrap();
+    let tip = Point::new(112.5, 87.5);
+    // Past the tip, the way it points: a cap 4 wide reaches these.
+    let beyond: Vec<Point> = [1.0, 2.0, 3.0]
+        .iter()
+        .map(|r| tip - *r * kurbo::Vec2::new(1.0, 3.0).normalize())
+        .collect();
+    for (alignment, capped) in [
+        (StrokeAlignment::Inside, true),
+        (StrokeAlignment::Outside, false),
+    ] {
+        let solid = StrokeStyle::new(4.0).with_alignment(alignment);
+        let whole = stroke_aligned(&path, &solid, 0.05);
+        for p in &beyond {
+            assert_eq!(paints(&whole, *p), capped, "solid {alignment:?} at {p:?}");
+        }
+        // Wherever the pattern lies, the dashes paint past the tip only
+        // where the solid stroke does, and somewhere a dash is over it.
+        let mut covered = 0;
+        for k in 0..48 {
+            let offset = 0.25 * f64::from(k);
+            let dash = kurbo_se::DashStyle::from_pattern([7.0, 0.0, 3.0, 2.0]).with_offset(offset);
+            let out = stroke_aligned(&path, &solid.clone().with_dash(dash), 0.05);
+            let painted = beyond.iter().filter(|p| paints(&out, **p)).count();
+            assert!(
+                capped || painted == 0,
+                "{alignment:?}, offset {offset}: a dash paints past the tip"
+            );
+            covered += usize::from(painted == beyond.len());
+        }
+        assert_eq!(
+            capped,
+            covered > 0,
+            "{alignment:?}: {covered} offsets with the cap"
+        );
+    }
+}

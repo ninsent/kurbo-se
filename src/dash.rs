@@ -133,8 +133,8 @@ pub(crate) struct Phase {
 
 /// A validated dash configuration.
 ///
-/// The dasher, like kurbo's raw `dash()`, panics on an empty pattern and
-/// can loop forever on patterns with negative sums. Anything unusable maps
+/// The dasher, like kurbo's raw `dash()` up to 0.13.1, panics on an empty
+/// pattern and can loop forever on patterns with negative sums. Anything unusable maps
 /// to `None`, which renders solid, per the crate's documented contract.
 pub(crate) struct SanitizedDash<'a> {
     pub pattern: &'a [f64],
@@ -254,7 +254,7 @@ pub(crate) fn expand_dashed_subpath(
     work: &mut DashWork,
     left: &mut BezPath,
     right: &mut BezPath,
-    scratch: &mut BezPath,
+    scratch: &mut [BezPath; 2],
     out: &mut BezPath,
 ) {
     let DashWork {

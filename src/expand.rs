@@ -65,7 +65,7 @@
 use core::f64::consts::{FRAC_PI_2, PI};
 
 use kurbo::common::solve_quadratic;
-use kurbo::offset::offset_cubic;
+use kurbo::offset::{offset_cubic, offset_cubic_pair};
 use kurbo::{
     Affine, BezPath, Cap, CubicBez, Join, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv,
     PathEl, PathSeg, Point, QuadBez, Vec2,
@@ -452,7 +452,9 @@ pub(crate) struct Band<'a> {
     pub(crate) p: BandParams<'a>,
     left: &'a mut BezPath,
     right: &'a mut BezPath,
-    scratch: &'a mut BezPath,
+    /// Where an offset is worked out before a boundary takes it. Two, for
+    /// the two sides of a centered band, which are offset in one pass.
+    scratch: &'a mut [BezPath; 2],
     out: &'a mut BezPath,
     start_pt: Point,
     start_tan: Vec2,
@@ -466,8 +468,10 @@ pub(crate) struct Band<'a> {
     pub(crate) suppress_finish: bool,
     /// Where to note the inner corners of a raw offset, as the index of
     /// the element that connects the two offsets across each. The region
-    /// construction cuts the corner there (see `region`).
-    pub(crate) inner_marks: Option<&'a mut alloc::vec::Vec<u32>>,
+    /// construction cuts the corner there (see `region`). The left
+    /// boundary's, and the right's: a band that offsets both sides raw
+    /// notes each side's corners apart.
+    pub(crate) inner_marks: [Option<&'a mut alloc::vec::Vec<u32>>; 2],
     /// Whether the joint the band last passed got no join, for turning too
     /// little.
     unjoined: bool,
@@ -503,7 +507,7 @@ impl<'a> Band<'a> {
         p: BandParams<'a>,
         left: &'a mut BezPath,
         right: &'a mut BezPath,
-        scratch: &'a mut BezPath,
+        scratch: &'a mut [BezPath; 2],
         out: &'a mut BezPath,
     ) -> Self {
         // Nearly always empty already, and kurbo's `truncate` is a call.
@@ -525,7 +529,7 @@ impl<'a> Band<'a> {
             last_pt: Point::ORIGIN,
             last_tan: Vec2::ZERO,
             suppress_finish: false,
-            inner_marks: None,
+            inner_marks: [None, None],
             unjoined: false,
             dash: false,
             pivots: [None, None],
@@ -726,7 +730,7 @@ impl<'a> Band<'a> {
             }
             let fit = whole
                 .fits
-                .side(j as usize, side, d, tolerance, self.scratch)?;
+                .side(j as usize, side, d, tolerance, &mut self.scratch[0])?;
             let (start, end) = whole.fits.ends(fit);
             let a = if t0 <= 0.0 {
                 start
@@ -754,8 +758,8 @@ impl<'a> Band<'a> {
                 boundary.curve(c.p1, c.p2, c.p3);
                 continue;
             };
-            whole.fits.write(fit, a, b, self.scratch);
-            let els = self.scratch.elements();
+            whole.fits.write(fit, a, b, &mut self.scratch[0]);
+            let els = self.scratch[0].elements();
             let Some(PathEl::MoveTo(start)) = els.first().copied() else {
                 continue;
             };
@@ -781,27 +785,59 @@ impl<'a> Band<'a> {
         }
 
         let eps = COLLAPSE * self.p.tolerance;
-        if self.p.d_left == 0.0 {
+        let (d_left, d_right, tolerance) = (self.p.d_left, self.p.d_right, self.p.tolerance);
+        // A centered band has the same curve to offset by the same distance
+        // either way, and kurbo does both in one pass: what it works out
+        // from the curve alone, it works out once.
+        if d_left == d_right
+            && d_left != 0.0
+            && collapsed_offset(&c, -d_left, eps).is_none()
+            && collapsed_offset(&c, d_right, eps).is_none()
+        {
+            let [right, left] = &mut *self.scratch;
+            offset_piece_pair(c, d_right, tolerance, right, left);
+            self.take_offset(true, 1);
+            self.take_offset(false, 0);
+            self.last_pt = c.p3;
+            return;
+        }
+        if d_left == 0.0 {
             self.left.curve(c.p1, c.p2, c.p3);
-        } else if let Some(end) = collapsed_offset(&c, -self.p.d_left, eps) {
+        } else if let Some(end) = collapsed_offset(&c, -d_left, eps) {
             continue_past_rounding(self.left, end);
         } else {
-            offset_piece(c, -self.p.d_left, self.p.tolerance, self.scratch);
-            let healed = heal_start(self.left, self.scratch, self.p.raw_offset);
-            self.mark_healed(healed, true);
-            self.left.extend(self.scratch.iter().skip(1));
+            offset_piece(c, -d_left, tolerance, &mut self.scratch[0]);
+            self.take_offset(true, 0);
         }
-        if self.p.d_right == 0.0 {
+        if d_right == 0.0 {
             self.right.curve(c.p1, c.p2, c.p3);
-        } else if let Some(end) = collapsed_offset(&c, self.p.d_right, eps) {
+        } else if let Some(end) = collapsed_offset(&c, d_right, eps) {
             continue_past_rounding(self.right, end);
         } else {
-            offset_piece(c, self.p.d_right, self.p.tolerance, self.scratch);
-            let healed = heal_start(self.right, self.scratch, self.p.raw_offset);
-            self.mark_healed(healed, false);
-            self.right.extend(self.scratch.iter().skip(1));
+            offset_piece(c, d_right, tolerance, &mut self.scratch[0]);
+            self.take_offset(false, 0);
         }
         self.last_pt = c.p3;
+    }
+
+    /// Continue the left boundary, or the right, with the offset held in
+    /// scratch path `held`: a line to where it starts, if the boundary is
+    /// not there, and then the offset.
+    #[inline(always)]
+    fn take_offset(&mut self, left: bool, held: usize) {
+        let side = if left {
+            &mut *self.left
+        } else {
+            &mut *self.right
+        };
+        let healed = heal_start(side, &self.scratch[held], self.p.raw_offset);
+        self.mark_healed(healed, left);
+        let side = if left {
+            &mut *self.left
+        } else {
+            &mut *self.right
+        };
+        side.extend(self.scratch[held].iter().skip(1));
     }
 
     /// Note the line that just healed a raw offset onto the next curve's
@@ -816,7 +852,7 @@ impl<'a> Band<'a> {
         if !healed || !self.p.raw_offset || !self.unjoined {
             return;
         }
-        if let Some(marks) = self.inner_marks.as_mut() {
+        if let Some(marks) = self.inner_marks[usize::from(!left)].as_mut() {
             let side = if left { &*self.left } else { &*self.right };
             let at = (side.elements().len() - 1) as u32;
             if marks.last().map(|m| m & !HEALED) != Some(at) {
@@ -969,7 +1005,8 @@ impl<'a> Band<'a> {
                 if miter_ok {
                     // Miter on the outer side. The inner side routes
                     // through the joint center; nonzero winding cancels the
-                    // resulting overlap.
+                    // resulting overlap. A raw offset is each side's own
+                    // and goes straight across, as under a bevel.
                     if cross > 0.0 && self.p.d_left > 0.0 {
                         let last_n = Self::unit_norm(ab);
                         let fp_last = p0 - self.p.d_left * last_n;
@@ -977,7 +1014,7 @@ impl<'a> Band<'a> {
                         let h = ab.cross(fp_this - fp_last) / cross;
                         let miter_pt = fp_this - cd * h;
                         self.left.line(miter_pt);
-                        if self.p.d_right > 0.0 {
+                        if self.p.d_right > 0.0 && !self.p.raw_offset {
                             self.right.line(p0);
                         }
                     } else if cross < 0.0 && self.p.d_right > 0.0 {
@@ -987,7 +1024,7 @@ impl<'a> Band<'a> {
                         let h = ab.cross(fp_this - fp_last) / cross;
                         let miter_pt = fp_this - cd * h;
                         self.right.line(miter_pt);
-                        if self.p.d_left > 0.0 {
+                        if self.p.d_left > 0.0 && !self.p.raw_offset {
                             self.left.line(p0);
                         }
                     }
@@ -1015,12 +1052,12 @@ impl<'a> Band<'a> {
             }
         }
         if self.p.raw_offset {
-            if let Some(marks) = self.inner_marks.as_mut() {
-                let inner = if cross > 0.0 {
-                    &*self.right
-                } else {
-                    &*self.left
-                };
+            let (inner, marks) = if cross > 0.0 {
+                (&*self.right, &mut self.inner_marks[1])
+            } else {
+                (&*self.left, &mut self.inner_marks[0])
+            };
+            if let Some(marks) = marks.as_mut() {
                 let els = inner.elements();
                 if els.len() == inner_at + 1 && matches!(els[inner_at], PathEl::LineTo(_)) {
                     marks.push(inner_at as u32);
@@ -2108,12 +2145,49 @@ fn heal_start(side: &mut BezPath, offset: &BezPath, raw: bool) -> bool {
 /// Should the offset still not be finite, it is the straight line between
 /// its two ends, which are known from the curve's tangents there.
 pub(crate) fn offset_piece(c: CubicBez, d: f64, tolerance: f64, out: &mut BezPath) {
-    const HAIR: f64 = 1e-9;
     let (tan0, tan1) = tangents(&PathSeg::Cubic(c));
+    offset_cubic(eased(&c, tan0, tan1), d, tolerance, out);
+    settle(&c, tan0, tan1, d, out);
+}
+
+/// [`offset_piece`] of `c` by `d` into `positive` and by `-d` into
+/// `negative`, in one pass of kurbo's `offset_cubic_pair`.
+///
+/// Each path comes out as `offset_piece` leaves it, to the bit: kurbo makes
+/// the same decisions for a side whether or not it has the other in hand,
+/// and what is done here before and after is done for each as it is there.
+pub(crate) fn offset_piece_pair(
+    c: CubicBez,
+    d: f64,
+    tolerance: f64,
+    positive: &mut BezPath,
+    negative: &mut BezPath,
+) {
+    let (tan0, tan1) = tangents(&PathSeg::Cubic(c));
+    let eased = eased(&c, tan0, tan1);
+    // kurbo continues two paths from where they stand, so each is started
+    // here, where `offset_cubic` starts it.
+    let norm = tangents(&PathSeg::Cubic(eased)).0.normalize().turn_90();
+    positive.truncate(0);
+    negative.truncate(0);
+    positive.start_at(eased.p0 + d * norm);
+    negative.start_at(eased.p0 + -d * norm);
+    offset_cubic_pair(eased, d, tolerance, positive, negative);
+    settle(&c, tan0, tan1, d, positive);
+    settle(&c, tan0, tan1, -d, negative);
+}
+
+/// `c` as kurbo is given it by [`offset_piece`], whose tangents at its ends
+/// are `tan0` and `tan1`: with a handle that lies on its end point moved a
+/// hair off it, and made the smallest of loops if it is at rest between its
+/// ends (see [`looped`]).
+#[inline]
+fn eased(c: &CubicBez, tan0: Vec2, tan1: Vec2) -> CubicBez {
+    const HAIR: f64 = 1e-9;
     let size = [c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0, c.p3 - c.p2]
         .iter()
         .fold(0.0, |m: f64, v| m.max(math::hypot(v.x, v.y)));
-    let mut eased = c;
+    let mut eased = *c;
     let (h0, h1) = (math::hypot(tan0.x, tan0.y), math::hypot(tan1.x, tan1.y));
     if size > 0.0 && h0 > 0.0 && h1 > 0.0 {
         let hair = HAIR * size;
@@ -2125,7 +2199,15 @@ pub(crate) fn offset_piece(c: CubicBez, d: f64, tolerance: f64, out: &mut BezPat
             eased.p2 = c.p3 - tan1 * (hair / h1);
         }
     }
-    offset_cubic(eased, d, tolerance, out);
+    looped(&eased).unwrap_or(eased)
+}
+
+/// Make kurbo's offset of `c` by `d`, in `out`, one the band can use: the
+/// straight line between the offset's two ends if it is empty or not
+/// finite, and otherwise with no piece that crosses itself (see
+/// [`uncross`]).
+#[inline]
+fn settle(c: &CubicBez, tan0: Vec2, tan1: Vec2, d: f64, out: &mut BezPath) {
     let finite = |el: &PathEl| match *el {
         PathEl::MoveTo(a) | PathEl::LineTo(a) => a.is_finite(),
         PathEl::QuadTo(a, b) => a.is_finite() && b.is_finite(),
@@ -2136,6 +2218,132 @@ pub(crate) fn offset_piece(c: CubicBez, d: f64, tolerance: f64, out: &mut BezPat
         out.truncate(0);
         out.start_at(c.p0 + d * Band::unit_norm(tan0));
         out.line(c.p3 + d * Band::unit_norm(tan1));
+        return;
+    }
+    uncross(out);
+}
+
+/// `c` with both handles a hair longer, if it comes to rest between its
+/// ends: an exact cusp, made the smallest of loops.
+///
+/// At a cusp the tangent turns half a turn at once, and which way round is
+/// not in the curve: lengthen its handles by anything at all and it is a
+/// loop, shorten them and it is a point the curve turns back at. An offset
+/// swings round the cusp one way or the other accordingly, over the tip or
+/// back through the curve's own strands. kurbo decides by the sign of a
+/// quantity that is zero at a cusp. Where it is exactly zero, as for a
+/// whole cubic with round coordinates, it reads a loop. For a piece of the
+/// same cubic, cut out by a dash, it is rounding either way, and not the
+/// same way from one kurbo to the next: over the cusp of `M50,200 C200,50
+/// 0,50 250,200`, a dash of a stroke on one side has the cap round the tip
+/// that the solid stroke has there under 0.13.1 and lacks it under 0.13.2,
+/// and on the other side the dash had a cap the solid stroke never had.
+///
+/// So the choice is made here, as kurbo makes it for the whole curve:
+/// handles a thousand millionth longer put the piece on the loop's side by
+/// many times any rounding, and move it by nothing that shows.
+fn looped(c: &CubicBez) -> Option<CubicBez> {
+    const HAIR: f64 = 1e-9;
+    let (d0, d1, d2) = (c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2);
+    // The velocity is a quadratic with these for control points, and it
+    // passes through nothing they do not surround: where they all point
+    // within a quarter turn of each other, it does not come near zero.
+    if d0.dot(d1) > 0.0 && d1.dot(d2) > 0.0 && d0.dot(d2) > 0.0 {
+        return None;
+    }
+    let reach = d0.hypot2().max(d1.hypot2()).max(d2.hypot2());
+    if d0.hypot2() == 0.0 || d2.hypot2() == 0.0 {
+        return None;
+    }
+    let velocity = kurbo::QuadBez::new(d0.to_point(), d1.to_point(), d2.to_point());
+    let slowest = kurbo::ParamCurveNearest::nearest(&velocity, Point::ORIGIN, 1e-9);
+    let at_rest = slowest.distance_sq <= HAIR * HAIR * reach;
+    (at_rest && slowest.t > 0.0 && slowest.t < 1.0)
+        .then(|| CubicBez::new(c.p0, c.p1 + HAIR * d0, c.p2 - HAIR * d2, c.p3))
+}
+
+/// Where a cubic crosses itself, as its two parameters in order, if it
+/// does between its ends.
+///
+/// With the cubic as `a t³ + b t² + c t + p0`, two parameters `t1` and
+/// `t2` of one point have `a (s² − p) + b s + c = 0` for their sum `s` and
+/// product `p`, which the cross products with `a` and with `b` solve.
+pub(crate) fn self_crossing(c: &CubicBez) -> Option<(f64, f64)> {
+    // Nearly every cubic goes one way: its three legs point within a
+    // quarter turn of each other, so it moves steadily along the line
+    // between them and cannot come back to where it was.
+    let (d0, d1, d2) = (c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2);
+    if d0.dot(d1) > 0.0 && d1.dot(d2) > 0.0 && d0.dot(d2) > 0.0 {
+        return None;
+    }
+    let a = (c.p3 - c.p0) + 3.0 * (c.p1 - c.p2);
+    let b = 3.0 * ((c.p2 - c.p1) - (c.p1 - c.p0));
+    let c1 = 3.0 * (c.p1 - c.p0);
+    let ab = a.cross(b);
+    if ab == 0.0 {
+        return None;
+    }
+    let sum = -a.cross(c1) / ab;
+    let product = sum * sum - b.cross(c1) / ab;
+    let disc = sum * sum - 4.0 * product;
+    // Two parameters, not one twice: that is a cusp, which crosses nothing.
+    if disc.is_nan() || disc <= 0.0 {
+        return None;
+    }
+    let root = math::sqrt(disc);
+    let (t1, t2) = (0.5 * (sum - root), 0.5 * (sum + root));
+    // A curve that only closes on itself, end on end, does not cross.
+    (t1 >= 0.0 && t2 <= 1.0 && (t1 > 0.0 || t2 < 1.0)).then_some((t1, t2))
+}
+
+/// Cut every cubic of `path` that crosses itself in two, between the two
+/// places where it does.
+///
+/// Everything that looks for the crossings of an outline looks between
+/// its pieces, since kurbo up to 0.13.1 never gave an offset that crossed
+/// itself within one. Since 0.13.2 it does: the offset of a loop towards
+/// its inside can be one cubic whose ends cross, and nothing then saw that
+/// the loop's inner edge closes there, so the edge was dropped whole and
+/// the loop came out filled. In two halves it is the same curve, and its
+/// crossing is between pieces again.
+fn uncross(path: &mut BezPath) {
+    let crossed = |els: &[PathEl]| {
+        let mut last = Point::ORIGIN;
+        els.iter().any(|el| {
+            let found = match *el {
+                PathEl::CurveTo(p1, p2, p3) => {
+                    self_crossing(&CubicBez::new(last, p1, p2, p3)).is_some()
+                }
+                _ => false,
+            };
+            last = el.end_point().unwrap_or(last);
+            found
+        })
+    };
+    if !crossed(path.elements()) {
+        return;
+    }
+    let els: alloc::vec::Vec<PathEl> = path.elements().to_vec();
+    path.truncate(0);
+    let mut last = Point::ORIGIN;
+    for el in els {
+        match el {
+            PathEl::CurveTo(p1, p2, p3) => {
+                let c = CubicBez::new(last, p1, p2, p3);
+                match self_crossing(&c) {
+                    Some((t1, t2)) => {
+                        let mid = 0.5 * (t1 + t2);
+                        let (head, tail) = (c.subsegment(0.0..mid), c.subsegment(mid..1.0));
+                        path.curve(head.p1, head.p2, head.p3);
+                        // The halves meet where the whole ends, to the bit.
+                        path.curve(tail.p1, tail.p2, p3);
+                    }
+                    None => path.put(el),
+                }
+            }
+            _ => path.put(el),
+        }
+        last = el.end_point().unwrap_or(last);
     }
 }
 
@@ -2418,6 +2626,98 @@ pub(crate) fn square_cap(out: &mut BezPath, close: bool, center: Point, norm: Ve
 mod tests {
     use super::*;
 
+    /// A cubic's crossing with itself is found where it is, and only where
+    /// there is one between its ends.
+    #[test]
+    fn a_cubic_crossing_itself_is_found() {
+        // A loop: the two parameters are one point.
+        let looped = CubicBez::new((20.0, 150.0), (200.0, 20.0), (0.0, 20.0), (180.0, 150.0));
+        let (t1, t2) = self_crossing(&looped).expect("the loop crosses itself");
+        assert!(0.0 < t1 && t1 < t2 && t2 < 1.0, "{t1} {t2}");
+        assert!((looped.eval(t1) - looped.eval(t2)).hypot() < 1e-9);
+        // An arch, an S and a line do not cross themselves.
+        for c in [
+            CubicBez::new((0.0, 0.0), (0.0, 90.0), (30.0, 90.0), (30.0, 0.0)),
+            CubicBez::new((0.0, 0.0), (50.0, -80.0), (50.0, 80.0), (100.0, 0.0)),
+            CubicBez::new((0.0, 0.0), (10.0, 10.0), (20.0, 20.0), (30.0, 30.0)),
+        ] {
+            assert_eq!(self_crossing(&c), None, "{c:?}");
+        }
+        // A cusp is one parameter twice, which crosses nothing.
+        let cusp = CubicBez::new((50.0, 200.0), (200.0, 50.0), (0.0, 50.0), (250.0, 200.0));
+        assert_eq!(self_crossing(&cusp), None);
+        // A curve that closes end on end meets itself only there.
+        let drop = CubicBez::new((100.0, 68.0), (92.0, 47.0), (108.0, 47.0), (100.0, 68.0));
+        assert_eq!(self_crossing(&drop), None);
+    }
+
+    /// An offset that comes back as one cubic crossing itself goes on as
+    /// two that cross each other: the same curve, to rounding.
+    #[test]
+    fn an_offset_crossing_itself_is_cut_in_two() {
+        let whole = CubicBez::new(
+            (100.93, 67.53),
+            (93.69, 48.82),
+            (106.31, 48.82),
+            (99.07, 67.53),
+        );
+        assert!(self_crossing(&whole).is_some());
+        let mut path = BezPath::new();
+        path.move_to(whole.p0);
+        path.curve_to(whole.p1, whole.p2, whole.p3);
+        uncross(&mut path);
+        let halves: alloc::vec::Vec<CubicBez> = path
+            .segments()
+            .map(|seg| match seg {
+                PathSeg::Cubic(c) => c,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(halves.len(), 2);
+        assert_eq!((halves[0].p0, halves[1].p3), (whole.p0, whole.p3));
+        assert!(halves.iter().all(|half| self_crossing(half).is_none()));
+        // Each half is a stretch of the whole.
+        let (t1, t2) = self_crossing(&whole).unwrap();
+        let mid = 0.5 * (t1 + t2);
+        for (half, (from, to)) in halves.iter().zip([(0.0, mid), (mid, 1.0)]) {
+            for k in 0..=8 {
+                let u = f64::from(k) / 8.0;
+                let on_whole = whole.eval(from + u * (to - from));
+                assert!((half.eval(u) - on_whole).hypot() < 1e-9);
+            }
+        }
+        // And a path with nothing to cut is left as it is.
+        let mut plain = BezPath::new();
+        plain.move_to((0.0, 0.0));
+        plain.curve_to((0.0, 90.0), (30.0, 90.0), (30.0, 0.0));
+        let before = plain.clone();
+        uncross(&mut plain);
+        assert_eq!(plain, before);
+    }
+
+    /// A cubic at rest between its ends is made a loop by a hair, and no
+    /// other cubic is touched.
+    #[test]
+    fn an_exact_cusp_is_made_a_loop() {
+        let cusp = CubicBez::new((50.0, 200.0), (200.0, 50.0), (0.0, 50.0), (250.0, 200.0));
+        let made = looped(&cusp).expect("at rest at its middle");
+        assert_eq!((made.p0, made.p3), (cusp.p0, cusp.p3));
+        assert!((made.p1 - cusp.p1).hypot() < 1e-6 && (made.p2 - cusp.p2).hypot() < 1e-6);
+        assert!(self_crossing(&made).is_some(), "a loop crosses itself");
+        // So is a piece of it that holds the cusp, which is what a dash is.
+        assert!(looped(&cusp.subsegment(0.31..0.74)).is_some());
+        // A piece that stops short of the cusp, a loop, an arch and an S
+        // are not at rest anywhere.
+        for c in [
+            cusp.subsegment(0.0..0.45),
+            CubicBez::new((20.0, 150.0), (200.0, 20.0), (0.0, 20.0), (180.0, 150.0)),
+            CubicBez::new((0.0, 0.0), (0.0, 90.0), (30.0, 90.0), (30.0, 0.0)),
+            CubicBez::new((0.0, 0.0), (50.0, -80.0), (50.0, 80.0), (100.0, 0.0)),
+        ] {
+            assert_eq!(looped(&c), None, "{c:?}");
+        }
+    }
+
     /// The offset of a piece of a cubic whose last handle is on its end
     /// point is finite. kurbo's own offset of these pieces is not: the
     /// ones here are those it failed on of 1,200 tried.
@@ -2461,6 +2761,77 @@ mod tests {
                     .all(|el| el.end_point().is_none_or(|p| p.is_finite()))
             );
         }
+    }
+
+    /// Both sides offset in one pass are the two offset one at a time, to
+    /// the bit, start points and all: for ordinary curves, and for the ones
+    /// `offset_piece` eases, loops, straightens and uncrosses.
+    #[test]
+    fn offset_piece_pair_matches_one_side_at_a_time() {
+        let without_end_speed = CubicBez::new(
+            (0.5105915448728071, 65.27456220750506),
+            (143.8373962228369, 68.5633180460719),
+            (138.39014508343277, 91.68458184689527),
+            (138.39014508343277, 91.68458184689527),
+        );
+        let cusp = CubicBez::new((50.0, 200.0), (200.0, 50.0), (0.0, 50.0), (250.0, 200.0));
+        let k = 8.0 * 0.552_284_749_8;
+        let mut cubics = alloc::vec![
+            without_end_speed,
+            without_end_speed.subsegment(0.265..1.0),
+            without_end_speed.subsegment(0.345..1.0),
+            CubicBez::new(
+                without_end_speed.p3,
+                without_end_speed.p2,
+                without_end_speed.p1,
+                without_end_speed.p0,
+            ),
+            cusp,
+            cusp.subsegment(0.31..0.74),
+            cusp.subsegment(0.0..0.45),
+            // A loop, whose offset towards its inside crosses itself.
+            CubicBez::new((20.0, 150.0), (200.0, 20.0), (0.0, 20.0), (180.0, 150.0)),
+            CubicBez::new((0.0, 0.0), (0.0, 90.0), (30.0, 90.0), (30.0, 0.0)),
+            CubicBez::new((0.0, 0.0), (50.0, -80.0), (50.0, 80.0), (100.0, 0.0)),
+            CubicBez::new((8.0, 0.0), (8.0, k), (k, 8.0), (0.0, 8.0)),
+            CubicBez::new((8.0, 0.0), (8.0, 0.0), (k, 8.0), (0.0, 8.0)),
+            // Too small to have a direction: kurbo's offset is not a number.
+            CubicBez::new((5.0, 5.0), (5.0 + 1e-7, 5.0), (5.0, 5.0 + 1e-7), (5.0, 5.0)),
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..150 {
+            let mut pt = || (200.0 * next(), 200.0 * next());
+            let c = CubicBez::new(pt(), pt(), pt(), pt());
+            // The curve, and a piece of it, as a dash is.
+            let t0 = 0.8 * next();
+            cubics.push(c);
+            cubics.push(c.subsegment(t0..t0 + 0.2));
+        }
+        let mut bare = 0;
+        let [mut by, mut back, mut positive, mut negative] = [(); 4].map(|()| BezPath::new());
+        for c in &cubics {
+            for d in [0.4, 3.0, 40.0] {
+                for tolerance in [0.25, 1e-3] {
+                    offset_piece(*c, d, tolerance, &mut by);
+                    offset_piece(*c, -d, tolerance, &mut back);
+                    offset_piece_pair(*c, d, tolerance, &mut positive, &mut negative);
+                    assert_eq!(positive.elements(), by.elements(), "{c:?} by {d}");
+                    assert_eq!(negative.elements(), back.elements(), "{c:?} by -{d}");
+                    // And whichever way round the distance is given.
+                    offset_piece_pair(*c, -d, tolerance, &mut negative, &mut positive);
+                    assert_eq!(positive.elements(), by.elements(), "{c:?} from -{d}");
+                    assert_eq!(negative.elements(), back.elements(), "{c:?} from {d}");
+                    bare += usize::from(by.elements().len() < 2 || back.elements().len() < 2);
+                }
+            }
+        }
+        assert_eq!(bare, 0, "every offset has a start and something after it");
     }
 
     /// An arc offset towards its centre by its own radius has collapsed.
@@ -2509,7 +2880,7 @@ mod tests {
     fn band_run(els: &[PathEl], p: BandParams<'_>) -> BezPath {
         let mut left = BezPath::new();
         let mut right = BezPath::new();
-        let mut scratch = BezPath::new();
+        let mut scratch = [BezPath::new(), BezPath::new()];
         let mut out = BezPath::new();
         let mut band = Band::new(p, &mut left, &mut right, &mut scratch, &mut out);
         band.run(els.iter().copied());

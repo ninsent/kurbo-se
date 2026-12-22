@@ -37,7 +37,7 @@ pub struct AlignedStrokeCtx {
     input: BezPath,
     left: BezPath,
     right: BezPath,
-    scratch: BezPath,
+    scratch: [BezPath; 2],
     sink: BezPath,
     output: BezPath,
     source: crate::region::SourceIndex,
@@ -330,6 +330,7 @@ pub fn stroke_aligned_with<'a>(
                 width,
                 &base,
                 split_accuracy,
+                crate::region::Offsets::Own,
                 left,
                 right,
                 scratch,
@@ -415,6 +416,9 @@ pub fn stroke_aligned_with<'a>(
                 tolerance,
                 source,
             );
+            // The dilation's raw offsets and the erosion's are the two sides
+            // of one band, so the first call makes both and the second
+            // takes its own from it.
             let dilation = crate::region::region_loops(
                 &specs,
                 crate::region::RegionKind::Dilation,
@@ -423,6 +427,7 @@ pub fn stroke_aligned_with<'a>(
                 half,
                 &base,
                 split_accuracy,
+                crate::region::Offsets::Both,
                 left,
                 right,
                 scratch,
@@ -448,6 +453,7 @@ pub fn stroke_aligned_with<'a>(
                 half,
                 &base,
                 split_accuracy,
+                crate::region::Offsets::Kept,
                 left,
                 right,
                 scratch,

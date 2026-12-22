@@ -18,7 +18,7 @@ kurbo-se = { path = "../.." }
 kurbo-se-ref = { path = "../../target/regress-ref" }
 # Must resolve to the same kurbo as both kurbo-se versions, so that
 # `kurbo::BezPath` is one type across the comparison.
-kurbo = { version = "0.13.1", default-features = false, features = ["std"] }
+kurbo = { version = "0.13.2", default-features = false, features = ["std"] }
 # Glyph outlines for the text cases.
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 

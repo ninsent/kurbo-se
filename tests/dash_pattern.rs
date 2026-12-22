@@ -101,17 +101,25 @@ fn subpath_starts(els: impl Iterator<Item = PathEl>) -> Vec<Point> {
 }
 
 /// Where `kurbo::dash` starts each dash of nonzero length. When the offset
-/// lands exactly where a dash ends, kurbo also reports a zero-length dash
-/// at the start. With butt caps it draws nothing, so it is left out.
+/// lands exactly where a dash ends, kurbo up to 0.13.1 also reports a
+/// zero-length dash at the start. With butt caps it draws nothing, so it is
+/// left out.
+///
+/// One start of kurbo's is not one of this crate's. A dash that ends
+/// exactly at the start point of a closed subpath, where another begins,
+/// is joined to it here, as a dash that runs through that point is: kurbo
+/// did the same up to 0.13.1, and since 0.13.2 keeps the two apart. They
+/// paint the same, and joined there is a join at a corner, not two caps.
 fn dash_starts(path: &BezPath, offset: f64, pattern: &[f64]) -> Vec<Point> {
-    let mut starts = Vec::new();
+    // Each dash of nonzero length: where it starts and where it ends.
+    let mut dashes: Vec<(Point, Point)> = Vec::new();
     let mut current: Option<(Point, f64)> = None;
     let mut last = Point::ORIGIN;
     for el in kurbo::dash(path.iter(), offset, pattern).chain([PathEl::MoveTo(Point::ORIGIN)]) {
         if let PathEl::MoveTo(p) = el {
             if let Some((start, len)) = current.take() {
                 if len > 1e-9 {
-                    starts.push(start);
+                    dashes.push((start, last));
                 }
             }
             current = Some((p, 0.0));
@@ -120,7 +128,30 @@ fn dash_starts(path: &BezPath, offset: f64, pattern: &[f64]) -> Vec<Point> {
         }
         last = el.end_point().unwrap_or(last);
     }
-    starts
+    // The start points of the closed subpaths.
+    let mut seams: Vec<Point> = Vec::new();
+    let mut start = Point::ORIGIN;
+    for el in path.iter() {
+        match el {
+            PathEl::MoveTo(p) => start = p,
+            PathEl::ClosePath => seams.push(start),
+            _ => {}
+        }
+    }
+    let near = |a: Point, b: Point| (a - b).hypot() < 1e-9;
+    dashes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &(start, _))| {
+            let joined = seams.iter().any(|s| near(*s, start))
+                && dashes
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &(_, end))| j != i && near(end, start));
+            !joined
+        })
+        .map(|(_, &(start, _))| start)
+        .collect()
 }
 
 /// Each corner of `path` with how far its window reaches from the vertex,

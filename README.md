@@ -135,16 +135,16 @@ release):
 | Case | time |
 |---|---|
 | 10-point star (lines), inside, solid | 2.8 µs |
-| circle (62 segs), center, solid | 26 µs (kurbo's native stroker: 12.4 µs) |
-| circle (62 segs), inside, solid | 16 µs |
-| circle, inside, dashed + round dash caps | 35 µs (29 µs with a reused context) |
-| donut (124 segs, hole), inside, solid | 41 µs |
-| 40-cubic wavy path, inside, solid | 68 µs |
-| 40-cubic wavy path, inside, dashed | 69 µs |
+| circle (62 segs), center, solid | 18 µs (kurbo's native stroker: 4.6 µs) |
+| circle (62 segs), inside, solid | 14 µs |
+| circle, inside, dashed + round dash caps | 32 µs (26 µs with a reused context) |
+| donut (124 segs, hole), inside, solid | 36 µs |
+| 40-cubic wavy path, inside, solid | 33 µs |
+| 40-cubic wavy path, inside, dashed | 44 µs |
 | 750-tooth gear, inside, width 8 | 5.4 ms (round joins: 8.9 ms) |
 | circle drawn as 4,000 tiny lines, inside, width 4 | 0.57 ms |
 | raw freehand trace (2,000 points), inside, width 3 | 91 µs |
-| organic blob (800 cubics), inside, width 8 | 189 µs |
+| organic blob (800 cubics), inside, width 8 | 157 µs |
 | plate with 64 round holes, inside, width 4 | 448 µs |
 | braid crossing itself 161 times (998 lines), outside, width 6 | 3.3 ms |
 
@@ -153,9 +153,14 @@ magnitudes rather than exact figures. `cargo bench --bench workloads`
 runs these cases and many more.
 
 Solid centered strokes on closed contours use the same set construction as
-one-sided ones; that is what keeps an over-wide circle solid. Centered
-strokes on open subpaths and all dashed centered strokes keep the direct
-band at kurbo-stroker cost. One-sided strokes pay for the region
+one-sided ones; that is what keeps an over-wide circle solid. Its two
+regions, the fill dilated and the fill eroded, take their offsets from one
+run of a band over the contours, each curve offset on both sides at once.
+Centered strokes on open subpaths and all dashed centered strokes keep the
+direct band, which offsets both sides of a curve at once as well, as
+kurbo's stroker has since 0.13.2. kurbo's stroker is still ahead there:
+one and a half times as fast on the circle left open, and a tenth faster
+on a wavy path of tight S-curves. One-sided strokes pay for the region
 construction, but most outlines take a short way through it. The offsets
 are cut at their inner corners where they cross, and when nothing else
 crosses them — most outlines at ordinary widths — each offset loop is
@@ -173,7 +178,7 @@ leaves the fill by less than `tolerance`, so the usual cost is a per-dash
 scan, not a Boolean. Dashes are cut by the crate's own dasher, which
 measures each curve once and then places every dash edge on it exactly:
 on curves that is several times faster than `kurbo::dash`, and on
-polylines it gives `kurbo::dash`'s dashes to the bit. A dash on a straight
+polylines its dashes are `kurbo::dash`'s to the bit. A dash on a straight
 stretch costs about 50 ns. One with an edge beside a corner is cut to
 pivot round it, for about 0.4 µs more: a chart line of 1,000 points whose
 dashes mostly end beside a corner takes 145 µs.

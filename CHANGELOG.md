@@ -2,15 +2,136 @@
 
 This changelog follows <https://keepachangelog.com/en/>.
 
+## 0.3.1 (2026-12-22)
+
+Built for kurbo 0.13.2, and requires it. The API is unchanged.
+
+kurbo 0.13.2 came out on 17 December with a new algorithm behind
+`offset_cubic`, which every curved edge here is made with, and new rules
+for where `dash` breaks. It meets 0.3.0's requirement of 0.13.1, so a
+build of 0.3.0 without a lockfile has used it since. Under it 0.3.0 fills
+the loop of a curve stroked inside at a coarse tolerance, draws outlines
+on curves that are not the ones it was tested with, and fails four of its
+own tests. The first and third fixes below are for that. The second is
+for a fault that 0.2.2 has as well, found on the way.
+
+### Fixed
+
+- The inside stroke of a curve's loop keeps its inner edge. That edge is
+  the loop drawn in by the stroke's width, which crosses itself at the
+  foot of the loop and is kept from there round. Since 0.13.2 kurbo can
+  give it as one cubic, crossing itself between its own ends, and
+  everything here that looks for the crossings of an outline looks
+  between its pieces: nothing saw that the edge closes, it was dropped
+  whole, and the loop came out filled. `M20,150 C200,20 0,20 180,150`
+  stroked 1 wide inside at a tolerance of 0.25 did this under 0.13.2, and
+  0.05 wide under 0.13.1 as well, in 0.3.0. An offset that comes back as
+  a cubic crossing itself is now cut in two between the two places where
+  it does, which is the same curve with its crossing between pieces.
+- A closed path in one dash is its solid stroke. A dash longer than the
+  path goes all the way round, which is what the last frame of a stroke
+  drawing itself on looks like. `kurbo::dash` closes such a dash before
+  its last piece, 0.13.2 included, and the crate's own dasher copied
+  that, so the dash read as closed by a straight line in place of its
+  last segment, with another dash after it. In 0.3.0, and in 0.2.2
+  before it, a rectangle in one dash had no outline at all outside and
+  was filled inside and centered, and a circle had a chord for its last
+  quarter. The dasher now closes the dash after its last piece, and it
+  is expanded as the ring it is: the solid stroke, for a circle to the
+  bit. The ring is still not masked by the fill, as `DashStyle::cap`
+  says.
+- A dash over an exact cusp caps the tip as the solid stroke does. At a
+  cusp a curve stops and turns back, and which way an offset swings
+  round the point is not in the curve: with its handles a hair longer it
+  is a loop and the offset on one side goes over the tip, a hair shorter
+  and the other side's does. kurbo decides by the sign of a quantity that
+  is zero there. For a whole cubic with round coordinates it reads a
+  loop. For a piece of it, which is what a dash is, it is rounding either
+  way, and not the same way in 0.13.1 and 0.13.2. Over the cusp of
+  `M50,200 C200,50 0,50 250,200` the solid stroke has a cap round the tip
+  inside and none outside. Under 0.13.1 a dash there had the cap on both
+  sides, and under 0.13.2 on the outside only. A cubic at rest between
+  its ends now has its handles made a thousand millionth longer before
+  it is offset, whole or in pieces, so it is read as kurbo reads the
+  whole: the dash has the cap inside and none outside.
+
+### Changed
+
+- kurbo 0.13.2 is the least kurbo this builds with. One version of the
+  crate should draw one outline, and the outlines it is tested against
+  are now 0.13.2's. `COMPATIBILITY.md` has the table.
+- Outlines on curves move, within the tolerance, because kurbo's offsets
+  did. Of the 5,221 outlines of the regression corpus, against 0.3.0 on
+  kurbo 0.13.1, 3,116 are identical, 1,971 differ within the tolerance
+  and 134 by more. Of the 134, 52 are closed paths in one dash, put right
+  as above, and 69 of the rest are within two and a half tolerances:
+  mostly strokes 1 wide at a tolerance of 0.25, where each kurbo's offset
+  is within the tolerance of the true one on its own side of it. The
+  thirteen left are the loops and cusps fixed above, three centered
+  strokes that painted a little outside their reach under 0.13.1 and no
+  longer do, one that moves by 0.003, and four that differ by a sliver
+  of no area. Tested against what a stroke is, where that can be said,
+  none of the 134 is further from it than before except two rings on
+  shapes that cross themselves, which are not masked.
+- The dasher keeps the rules it had where kurbo 0.13.2 changed
+  `dash`'s, so no dash moves. A dash that ends exactly where the offset
+  or a segment does is still on there, for a piece of no length that the
+  dash pipeline drops, where kurbo no longer gives one. Two dashes that
+  meet exactly at the start point of a closed path are still joined, as
+  one that runs through it is, where kurbo now keeps them apart: they
+  paint the same, with a join at a corner and not two caps. And a dash
+  all the way round is closed after its last piece, as above. In dashes
+  that have length, a polyline's are still `kurbo::dash`'s to the bit.
+
+### Performance
+
+- Curves are faster, because kurbo's new offset is. Measured turn about
+  on one machine, 0.3.0 on kurbo 0.13.1 against this: a wavy path of 40
+  cubics stroked inside 76 µs to 37, and dashed 75 to 48; 400 cubics in
+  dashes of 12 and gaps of 6, inside, 644 to 411; a circle centered 28 to
+  23, before the changes below, and inside 17.0 to 14.5; a donut inside
+  44 to 39; a blob of 200 cubics inside 52 to 45, and of 800, 203 to 168.
+  Polylines take what they did. kurbo's own stroker gained more, 13.3 µs
+  to 4.9 on the circle, because it now offsets both sides of a curve in
+  one pass (`offset_cubic_pair`).
+- A centered stroke offsets both sides of a curve in one pass too, with
+  the same `offset_cubic_pair`, where it made a pass for each. On an open
+  path, on a closed one that crosses itself and in every dash, those are
+  the two sides of the centered band. A solid centered stroke on a closed
+  contour is the fill dilated less the fill eroded, and the offsets those
+  two are built from are now the two sides of one band, made in one run
+  over the contours where there was a run for each. The outlines are the
+  same to the bit: kurbo decides for each side as it does for one alone,
+  and works out once what it has from the curve and not from the side.
+  Measured turn about against a pass for each side: a wavy path of 40
+  cubics stroked 4 wide, 49 µs to 41, and in dashes of 12 and gaps of 6,
+  58 to 52; 400 cubics in those dashes, 577 to 511, and 200 in dashes and
+  gaps of 0.5, 1.27 ms to 1.12; 40 gentle arcs, 8.1 to 5.6, and dashed,
+  44 to 38; the circle left open, 10.1 to 7.5, closed and dashed, 15.4 to
+  13.1, and closed and solid, the 23 above to 19.5; a donut, 61 to 53; a
+  blob of 200 cubics, 74 to 65; a rounded rectangle 1 wide, 3.8 to 3.4.
+  Closed polylines take what they did.
+- An offset loop that nothing crosses is judged by three of its pieces,
+  and those are now taken by their place in it, where the loop was
+  walked twice with kurbo's `segments` to find them. Its chords are
+  summed straight off its elements, where two more walks made its pieces
+  first. Measured turn about, with kurbo's own stroker timed alongside
+  to tell the machine's drift from the change, a circle centered takes
+  2% less for it, and inside 1%; a blob of 800 cubics inside, 2%. A
+  rectangle takes what it did. The machine ran quicker in that run than
+  in the ones above, kurbo's stroker taking 4.5 µs on the circle where
+  it took 4.9, so its figures are lower: the centered circle's 23 and
+  19.5 above are 21.6 and 18.1 in it, and 17.7 after this change.
+
 ## 0.3.0 (2026-12-03)
 
 The API is as it was in 0.2.2, with one constant added, `MAX_DASHES`. The
-outlines are not, which is why this is 0.3: dashes are cut by the crate's own dasher and go round corners and
-along curves differently, and solid outlines of closed contours come out
-with fewer points. Solid outlines paint the same region to within the
-tolerance, apart from the fixes below. Dashed ones change as Changed and
-Fixed describe. A test that compares outlines element for element will
-see all of it.
+outlines are not, which is why this is 0.3: dashes are cut by the crate's
+own dasher and go round corners and along curves differently, and solid
+outlines of closed contours come out with fewer points. Solid outlines
+paint the same region to within the tolerance, apart from the fixes
+below. Dashed ones change as Changed and Fixed describe. A test that
+compares outlines element for element will see all of it.
 
 ### Performance
 

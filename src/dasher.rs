@@ -553,7 +553,22 @@ impl<T: Iterator<Item = PathEl>> Iterator for Dasher<'_, T> {
                 }
                 State::ToStash => {
                     if let Some(el) = self.step() {
-                        self.stash.push(el);
+                        // The step that gives the last piece of a dash
+                        // which went all the way round also closes it, so
+                        // the stash ends in its `ClosePath` already, and
+                        // the piece belongs before that. kurbo puts it
+                        // after, where it reads as closing the dash with a
+                        // line in place of its last segment and starting
+                        // another: a circle in one dash had a chord for
+                        // its last quarter.
+                        let closed = self.state == State::FromStash
+                            && matches!(self.stash.last(), Some(PathEl::ClosePath));
+                        if closed {
+                            let at = self.stash.len() - 1;
+                            self.stash.insert(at, el);
+                        } else {
+                            self.stash.push(el);
+                        }
                     }
                 }
                 State::Working => {
@@ -1025,21 +1040,80 @@ mod tests {
         &[10.0, 10.0, 0.5],
     ];
 
-    /// A polyline is cut with kurbo's own arithmetic, so it comes out as
-    /// `kurbo::dash` cuts it, to the bit, whatever the pattern and offset.
+    /// The dashes in a stream of elements, each from its `MoveTo`, as this
+    /// dasher and `kurbo::dash` agree on them.
+    ///
+    /// Since kurbo 0.13.2 the two differ in what covers no distance, which
+    /// the dash pipeline drops or draws for itself (see `crate::dash`), and
+    /// that is left out here:
+    ///
+    /// - a dash that ends exactly where the offset or a segment does. This
+    ///   dasher keeps kurbo 0.13.1's rule that it is still on there, and
+    ///   gives a piece of no length for it. kurbo no longer does;
+    /// - a zero-length dash, which is a degenerate piece here and a
+    ///   `LineTo` its own point in kurbo. Where the pattern has such dashes
+    ///   (`dots`), each is kept as its `MoveTo` alone, and otherwise a dash
+    ///   with nothing drawn is left out;
+    /// - an element kurbo could not place, `NaN` in both.
+    ///
+    /// And one that is a fault of kurbo's this dasher does not copy: the
+    /// `ClosePath` of a dash that went all the way round comes before its
+    /// last piece there. It is put after.
+    fn dashes_of(els: &[PathEl], dots: bool) -> Vec<Vec<PathEl>> {
+        let mut dashes: Vec<Vec<PathEl>> = Vec::new();
+        let mut last = Point::ORIGIN;
+        for &el in els {
+            let drawn = match el {
+                PathEl::MoveTo(p) => {
+                    dashes.push(alloc::vec![el]);
+                    last = p;
+                    continue;
+                }
+                PathEl::ClosePath => true,
+                // kurbo's zero-length dash is a `LineTo` the point it
+                // found again, an ulp from its `MoveTo` on a curve.
+                _ => el.is_finite() && points(&el).iter().any(|p| (*p - last).hypot() > 1e-9),
+            };
+            if drawn {
+                dashes
+                    .last_mut()
+                    .expect("a dash starts with a MoveTo")
+                    .push(el);
+            }
+            if el.is_finite() {
+                last = el.end_point().unwrap_or(last);
+            }
+        }
+        for dash in &mut dashes {
+            if let Some(at) = dash.iter().position(|el| *el == PathEl::ClosePath) {
+                dash.remove(at);
+                dash.push(PathEl::ClosePath);
+            }
+        }
+        dashes.retain(|dash| dash.len() > 1 || dots);
+        dashes
+    }
+
+    /// Whether a pattern has zero-length dashes, which are dots.
+    fn has_dots(pattern: &[f64]) -> bool {
+        pattern
+            .iter()
+            .enumerate()
+            .any(|(i, d)| *d == 0.0 && (i % 2 == 0 || pattern.len() % 2 == 1))
+    }
+
+    /// A polyline is cut with kurbo's own arithmetic, so its dashes come
+    /// out as `kurbo::dash` cuts them, to the bit, whatever the pattern and
+    /// offset.
     #[test]
     fn polyline_dashes_are_kurbos_to_the_bit() {
         for (i, path) in polylines().iter().enumerate() {
             for pattern in PATTERNS {
                 for offset in [0.0, 3.7, 12.0, -41.3, 1e4 + 0.25] {
                     let (ours, theirs) = dashed(path, offset, pattern);
-                    assert_eq!(ours.len(), theirs.len(), "path {i} {pattern:?} {offset}");
-                    for (a, b) in ours.iter().zip(&theirs) {
-                        // An element kurbo could not place is `NaN` in
-                        // both, and `NaN` is not equal to itself.
-                        let same = a == b || (!a.is_finite() && !b.is_finite());
-                        assert!(same, "path {i} {pattern:?} {offset}: {a:?} against {b:?}");
-                    }
+                    let dots = has_dots(pattern);
+                    let (ours, theirs) = (dashes_of(&ours, dots), dashes_of(&theirs, dots));
+                    assert_eq!(ours, theirs, "path {i} {pattern:?} {offset}");
                 }
             }
         }
@@ -1069,21 +1143,69 @@ mod tests {
             for pattern in PATTERNS {
                 for offset in [0.0, 3.7, -41.3] {
                     let (ours, theirs) = dashed(path, offset, pattern);
-                    assert_eq!(ours.len(), theirs.len(), "path {i} {pattern:?} {offset}");
-                    for (a, b) in ours.iter().zip(&theirs) {
-                        assert_eq!(
-                            core::mem::discriminant(a),
-                            core::mem::discriminant(b),
-                            "path {i} {pattern:?} {offset}"
-                        );
-                        let (pa, pb) = (points(a), points(b));
-                        for (p, q) in pa.iter().zip(&pb) {
-                            assert!(
-                                (*p - *q).hypot() < 2e-5,
-                                "path {i} {pattern:?} {offset}: {a:?} against {b:?}"
+                    let dots = has_dots(pattern);
+                    let (ours, theirs) = (dashes_of(&ours, dots), dashes_of(&theirs, dots));
+                    let case = alloc::format!("path {i} {pattern:?} {offset}");
+                    assert_eq!(ours.len(), theirs.len(), "{case}");
+                    for (ours, theirs) in ours.iter().zip(&theirs) {
+                        assert_eq!(ours.len(), theirs.len(), "{case}");
+                        for (a, b) in ours.iter().zip(theirs) {
+                            assert_eq!(
+                                core::mem::discriminant(a),
+                                core::mem::discriminant(b),
+                                "{case}"
                             );
+                            for (p, q) in points(a).iter().zip(&points(b)) {
+                                assert!((*p - *q).hypot() < 2e-5, "{case}: {a:?} against {b:?}");
+                            }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// A dash that goes all the way round a closed subpath comes out as
+    /// the subpath, closed after its last piece. `kurbo::dash` closes it
+    /// before, which reads as a line in place of the last segment and
+    /// another dash after it: a circle in one dash had a chord for its
+    /// last quarter, in 0.2.2 and 0.3.0.
+    #[test]
+    fn a_dash_all_the_way_round_closes_after_its_last_piece() {
+        let circle = Circle::new((50.0, 50.0), 40.0).to_path(0.1);
+        let mut square = BezPath::new();
+        square.move_to((10.0, 10.0));
+        square.line_to((50.0, 10.0));
+        square.line_to((50.0, 50.0));
+        square.line_to((10.0, 50.0));
+        square.close_path();
+        for (path, sides) in [(&circle, 4), (&square, 4)] {
+            for offset in [0.0, 7.3] {
+                let (mut stash, mut spans) = (Vec::new(), Vec::new());
+                let ours: Vec<PathEl> = dash(
+                    path.iter(),
+                    offset,
+                    &[1000.0, 10.0],
+                    &mut stash,
+                    Some(&mut spans),
+                    None,
+                )
+                .collect();
+                assert_eq!(ours.len(), sides + 2, "{ours:?}");
+                assert!(matches!(ours[0], PathEl::MoveTo(_)));
+                assert_eq!(ours[sides + 1], PathEl::ClosePath);
+                let drawn = &ours[1..=sides];
+                assert!(
+                    drawn
+                        .iter()
+                        .all(|el| !matches!(el, PathEl::MoveTo(_) | PathEl::ClosePath))
+                );
+                // The same pieces as the path's own, in order.
+                let own: Vec<Point> = kurbo::segments(path.iter()).map(|seg| seg.end()).collect();
+                let got: Vec<Point> = drawn.iter().filter_map(PathEl::end_point).collect();
+                assert_eq!(got.len(), own.len());
+                for (p, q) in got.iter().zip(&own) {
+                    assert!((*p - *q).hypot() < 1e-9, "{p:?} against {q:?}");
                 }
             }
         }

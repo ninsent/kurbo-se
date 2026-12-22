@@ -43,7 +43,7 @@
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use kurbo::{BezPath, Join, ParamCurve, PathEl, PathSeg, Point, Rect, Shape, Vec2};
+use kurbo::{BezPath, Join, Line, ParamCurve, PathEl, PathSeg, Point, Rect, Shape, Vec2};
 
 use crate::buckets::{Bands, Buckets};
 use crate::expand::Draw;
@@ -63,6 +63,25 @@ pub(crate) enum RegionKind {
     Erosion,
     /// `∂D`: offsets run away from the fill; the region is `F` grown by `w`.
     Dilation,
+}
+
+/// Whose raw offsets a call to [`region_loops`] works out.
+///
+/// A centered stroke is the dilation less the erosion at one width, and
+/// their raw offsets are the two sides of one band over the same contours.
+/// Made in one run, each curve's two offsets come from one pass of kurbo's
+/// `offset_cubic_pair` (see `Band::do_cubic`), and each side comes out as
+/// it does from a band of its own, to the bit.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Offsets {
+    /// Its own region's.
+    Own,
+    /// Both regions', in one run of the band. The other region's are kept
+    /// for the next call, which asks for that region with [`Offsets::Kept`].
+    Both,
+    /// None: the call before made them, with [`Offsets::Both`], for these
+    /// contours at this width and these parameters.
+    Kept,
 }
 
 /// One closed contour and the side its fill lies on.
@@ -1495,13 +1514,29 @@ impl CleanCheck<'_> {
     /// width.
     fn valid(&self, ri: usize, expected: i32) -> Option<bool> {
         let raw = &self.raws[ri];
-        let n = raw.segments().count();
+        // The three pieces are found by their place in the loop, and not
+        // by walking it, once to count its pieces and again to reach the
+        // last: with the walks that summed its chords (see `chord_sum`),
+        // that was 2% of a centered circle's stroke.
+        let run = ClosedRun::new(raw.elements());
+        let n = match &run {
+            Some(run) => run.len(),
+            None => raw.segments().count(),
+        };
         let picks = [0, n / 2, n.saturating_sub(1)];
         let mut verdict = None;
-        for (ix, seg) in raw.segments().enumerate() {
-            if !picks.contains(&ix) {
+        for (k, &ix) in picks.iter().enumerate() {
+            // A loop of one piece or two has fewer than three to pick.
+            if picks[..k].contains(&ix) {
                 continue;
             }
+            let seg = match &run {
+                Some(run) => run.piece(ix),
+                None => raw.segments().nth(ix),
+            };
+            let Some(seg) = seg else {
+                continue;
+            };
             let valid = self.bounds(seg.eval(0.5), ri, expected);
             match verdict {
                 None => verdict = Some(valid),
@@ -1511,6 +1546,81 @@ impl CleanCheck<'_> {
         }
         verdict
     }
+}
+
+/// A loop as [`region_loops`] closes it: a `MoveTo`, what is drawn from
+/// there, and a `ClosePath`, with no other of either between them. Its
+/// pieces are those kurbo's `segments` makes of it, a line back to the
+/// start included where the loop does not end there, and are found here
+/// by their place and not by walking the loop.
+struct ClosedRun<'a> {
+    /// The `MoveTo` and what is drawn after it.
+    els: &'a [PathEl],
+    /// The line the `ClosePath` draws, if it draws one.
+    closing: Option<Line>,
+}
+
+impl<'a> ClosedRun<'a> {
+    /// `els` as such a loop, if its ends say that it is one.
+    fn new(els: &'a [PathEl]) -> Option<Self> {
+        let (&PathEl::ClosePath, els) = els.split_last()? else {
+            return None;
+        };
+        let (PathEl::MoveTo(start), Some(end)) = (*els.first()?, els.last()?.end_point()) else {
+            return None;
+        };
+        debug_assert!(
+            els[1..]
+                .iter()
+                .all(|el| !matches!(el, PathEl::MoveTo(_) | PathEl::ClosePath)),
+            "a loop of the region construction is one closed run"
+        );
+        Some(ClosedRun {
+            els,
+            closing: (end != start).then(|| Line::new(end, start)),
+        })
+    }
+
+    /// How many pieces the loop has.
+    fn len(&self) -> usize {
+        self.els.len() - 1 + usize::from(self.closing.is_some())
+    }
+
+    /// Piece `k` of the loop, counted from 0.
+    fn piece(&self, k: usize) -> Option<PathSeg> {
+        match self.els.get(k + 1) {
+            Some(&el) => crate::expand::seg_from(self.els[k].end_point()?, el),
+            None if k + 1 == self.els.len() => self.closing.map(PathSeg::Line),
+            None => None,
+        }
+    }
+}
+
+/// The lengths of the chords of `els`' pieces, added up in order: of the
+/// pieces kurbo's `segments` makes of it, without making them. A
+/// `ClosePath` is the line back to the start of its subpath, where the
+/// path is not there already.
+fn chord_sum(els: &[PathEl]) -> f64 {
+    // `segments` starts a path that has no `MoveTo` at the end of its
+    // first element.
+    let first = els.first().and_then(|el| el.end_point());
+    let (mut start, mut last) = (first.unwrap_or(Point::ZERO), first.unwrap_or(Point::ZERO));
+    let mut sum = 0.0;
+    for el in els {
+        let to = match *el {
+            PathEl::MoveTo(p) => {
+                start = p;
+                last = p;
+                continue;
+            }
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => p,
+            PathEl::ClosePath if last == start => continue,
+            PathEl::ClosePath => start,
+        };
+        sum += (to - last).hypot();
+        last = to;
+    }
+    sum
 }
 
 /// Settles loops that nothing crosses, each as a whole (see
@@ -1596,9 +1706,10 @@ pub(crate) fn region_loops<'w>(
     width: f64,
     base: &BandParams<'_>,
     accuracy: f64,
+    offsets: Offsets,
     left: &mut BezPath,
     right: &mut BezPath,
-    scratch: &mut BezPath,
+    scratch: &mut [BezPath; 2],
     sink: &mut BezPath,
     work: &'w mut RegionWork,
 ) -> &'w [BezPath] {
@@ -1612,6 +1723,10 @@ pub(crate) fn region_loops<'w>(
         raws,
         trimmed,
         marks,
+        other_marks,
+        spare,
+        spare_marks,
+        spare_ends,
         cut,
         raw_index,
         cw,
@@ -1635,32 +1750,76 @@ pub(crate) fn region_loops<'w>(
         trimmed.resize_with(contours.len(), BezPath::new);
     }
     let trimmed = &mut trimmed[..contours.len()];
+    // What is kept is taken by the call it was kept for, or not at all.
+    let offsets = if offsets == Offsets::Kept && spare_ends.len() != contours.len() {
+        debug_assert!(false, "no offsets were kept for these contours");
+        Offsets::Own
+    } else {
+        offsets
+    };
+    if offsets != Offsets::Kept {
+        spare_marks.clear();
+        spare_ends.clear();
+    }
+    if offsets == Offsets::Both && spare.len() < contours.len() {
+        spare.resize_with(contours.len(), BezPath::new);
+    }
     // Whether every inner corner could be cut where it lies.
     let mut all_cut = true;
-    for ((c, dst), cut_dst) in contours.iter().zip(raws.iter_mut()).zip(trimmed.iter_mut()) {
+    for (i, ((c, dst), cut_dst)) in contours
+        .iter()
+        .zip(raws.iter_mut())
+        .zip(trimmed.iter_mut())
+        .enumerate()
+    {
         let side = match kind {
             RegionKind::Erosion => c.fill_side,
             RegionKind::Dilation => c.fill_side.opposite(),
         };
-        let (d_left, d_right) = crate::orient::side_distances(side, width);
-        let params = BandParams {
-            d_left,
-            d_right,
-            join_thresh: 2.0 * base.tolerance / width.max(1e-12),
-            raw_offset: true,
-            ..*base
-        };
-        marks.clear();
-        {
-            let mut band = Band::new(params, left, right, scratch, sink);
-            band.suppress_finish = true;
-            band.inner_marks = Some(&mut *marks);
-            band.run(c.els.iter().copied());
-        }
-        let raw: &BezPath = if side == StrokeSide::Left {
-            left
+        let (raw, marks): (&BezPath, &mut [u32]) = if offsets == Offsets::Kept {
+            let from = if i == 0 { 0 } else { spare_ends[i - 1] };
+            (&spare[i], &mut spare_marks[from..spare_ends[i]])
         } else {
-            right
+            let both = offsets == Offsets::Both;
+            let (d_left, d_right) = if both {
+                (width, width)
+            } else {
+                crate::orient::side_distances(side, width)
+            };
+            let params = BandParams {
+                d_left,
+                d_right,
+                join_thresh: 2.0 * base.tolerance / width.max(1e-12),
+                raw_offset: true,
+                ..*base
+            };
+            marks.clear();
+            other_marks.clear();
+            {
+                let mut band = Band::new(params, left, right, scratch, sink);
+                band.suppress_finish = true;
+                let own = Some(&mut *marks);
+                let other = both.then_some(&mut *other_marks);
+                band.inner_marks = if side == StrokeSide::Left {
+                    [own, other]
+                } else {
+                    [other, own]
+                };
+                band.run(c.els.iter().copied());
+            }
+            let (own, other) = if side == StrokeSide::Left {
+                (&mut *left, &mut *right)
+            } else {
+                (&mut *right, &mut *left)
+            };
+            if both {
+                // The other side's offset is the other region's. Its storage
+                // changes hands, so nothing is copied.
+                core::mem::swap(&mut spare[i], other);
+                spare_marks.extend_from_slice(other_marks);
+                spare_ends.push(spare_marks.len());
+            }
+            (&*own, &mut marks[..])
         };
         dst.truncate(0);
         cut_dst.truncate(0);
@@ -1689,6 +1848,10 @@ pub(crate) fn region_loops<'w>(
             dst.truncate(0);
             cut_dst.truncate(0);
         }
+    }
+    if offsets == Offsets::Kept {
+        // Taken, and the marks used up.
+        spare_ends.clear();
     }
 
     // Approximation error is subtracted from the `dist >= w` test so that a
@@ -2061,7 +2224,8 @@ fn corner_crossing(a: &PathSeg, b: &PathSeg, accuracy: f64) -> Option<(f64, f64)
 /// Working storage of the region construction. `AlignedStrokeCtx` keeps it,
 /// so repeated strokes reuse its buffers instead of allocating new ones.
 /// Each call clears what it uses first, so nothing carries over from one
-/// call to the next.
+/// call to the next but what the first asked to have kept for the second:
+/// see [`Offsets`].
 #[derive(Default, Debug)]
 pub(crate) struct RegionWork {
     /// The raw offset loops, one per contour of the current call.
@@ -2071,6 +2235,15 @@ pub(crate) struct RegionWork {
     /// The inner corners of the raw offset being built: see
     /// [`cut_inner_corners`].
     marks: Vec<u32>,
+    /// Those of the other side, where one run of the band offsets both.
+    other_marks: Vec<u32>,
+    /// The other region's raw offsets, kept for the call that builds it
+    /// (see [`Offsets`]): one per contour, their inner corners one
+    /// contour's after another's, and where each contour's end. No ends,
+    /// and nothing is kept.
+    spare: Vec<BezPath>,
+    spare_marks: Vec<u32>,
+    spare_ends: Vec<usize>,
     cut: CutSegs,
     raw_index: RawIndex,
     /// Per contour, whether it runs clockwise.
@@ -2167,13 +2340,7 @@ impl Paths {
 /// test whether they coincide. It is the caller's index of the raw loops,
 /// which the caller no longer needs by then, so this reuses its storage.
 fn drop_unresolvable(loops: &mut Paths, fuzz: f64, scratch: &mut RawIndex) {
-    let perimeter_of = |l: &BezPath| {
-        let mut per = 0.0;
-        for seg in l.segments() {
-            per += (seg.end() - seg.start()).hypot();
-        }
-        per
-    };
+    let perimeter_of = |l: &BezPath| chord_sum(l.elements());
     loops.retain(|l| l.elements().area().abs() > 0.5 * fuzz * perimeter_of(l).max(1.0));
     if loops.len() < 2 {
         return;
@@ -2490,10 +2657,7 @@ fn substantial_loop(path: &BezPath, accuracy: f64) -> bool {
     if path.elements().len() < 4 {
         return false;
     }
-    let mut perimeter = 0.0;
-    for seg in path.segments() {
-        perimeter += (seg.end() - seg.start()).hypot();
-    }
+    let perimeter = chord_sum(path.elements());
     path.elements().area().abs() > 2.0 * accuracy * perimeter.max(1.0)
 }
 
@@ -2900,7 +3064,7 @@ mod tests {
         let (mut l, mut r, mut s, mut sink) = (
             BezPath::new(),
             BezPath::new(),
-            BezPath::new(),
+            [BezPath::new(), BezPath::new()],
             BezPath::new(),
         );
         let specs = [ContourSpec {
@@ -2909,7 +3073,18 @@ mod tests {
         }];
         let mut work = RegionWork::default();
         region_loops(
-            &specs, kind, &mut index, &plan, w, &base, 1e-3, &mut l, &mut r, &mut s, &mut sink,
+            &specs,
+            kind,
+            &mut index,
+            &plan,
+            w,
+            &base,
+            1e-3,
+            Offsets::Own,
+            &mut l,
+            &mut r,
+            &mut s,
+            &mut sink,
             &mut work,
         )
         .to_vec()
@@ -3405,5 +3580,193 @@ mod tests {
             loops_for(&c, StrokeSide::Right, RegionKind::Erosion, 50.0).is_empty(),
             "collapsed offset at w = r must saturate"
         );
+    }
+
+    /// A closed run's pieces by their place are kurbo's segments of it, and
+    /// the chord sum is the sum over kurbo's segments, to the bit: with a
+    /// line back to the start and without, with a piece of no length, and
+    /// with no piece at all. The chord sum is that for any path.
+    #[test]
+    fn pieces_by_place_are_kurbo_segments() {
+        use PathEl::{ClosePath, CurveTo, LineTo, MoveTo, QuadTo};
+        let pt = Point::new;
+        let walked = |els: &[PathEl]| {
+            let mut sum = 0.0;
+            for seg in kurbo::segments(els.iter().copied()) {
+                sum += (seg.end() - seg.start()).hypot();
+            }
+            sum
+        };
+        let rect = Rect::new(0.0, 0.0, 80.0, 60.0).to_path(1e-9);
+        let circle = kurbo::Circle::new((3.0, 7.0), 50.0).to_path(1e-3);
+        let runs: [&[PathEl]; 6] = [
+            // Ends away from its start: the `ClosePath` draws a line.
+            rect.elements(),
+            circle.elements(),
+            // Ends on its start: it draws none.
+            &[
+                MoveTo(pt(1.0, 2.0)),
+                QuadTo(pt(5.0, 9.0), pt(8.0, 2.5)),
+                CurveTo(pt(9.0, -3.0), pt(4.0, -6.0), pt(2.0, -1.0)),
+                LineTo(pt(1.0, 2.0)),
+                ClosePath,
+            ],
+            // A piece of no length is a piece.
+            &[MoveTo(pt(3.0, 4.0)), LineTo(pt(3.0, 4.0)), ClosePath],
+            &[MoveTo(pt(3.0, 4.0)), LineTo(pt(3.5, 4.0)), ClosePath],
+            &[MoveTo(pt(1.0, 2.0)), ClosePath],
+        ];
+        for els in runs {
+            let run = ClosedRun::new(els).expect("a closed run");
+            let segs: Vec<PathSeg> = kurbo::segments(els.iter().copied()).collect();
+            assert_eq!(run.len(), segs.len(), "{els:?}");
+            for (k, seg) in segs.iter().enumerate() {
+                assert_eq!(run.piece(k), Some(*seg), "piece {k} of {els:?}");
+            }
+            assert_eq!(run.piece(segs.len()), None);
+            assert_eq!(run.piece(segs.len() + 1), None);
+            assert_eq!(chord_sum(els).to_bits(), walked(els).to_bits(), "{els:?}");
+        }
+        // What does not start with a `MoveTo` and end with a `ClosePath`
+        // is no closed run, and is walked as before.
+        let others: [&[PathEl]; 5] = [
+            &[],
+            &[
+                MoveTo(pt(1.0, 2.0)),
+                LineTo(pt(5.0, 2.0)),
+                LineTo(pt(5.0, 6.0)),
+            ],
+            &[LineTo(pt(5.0, 2.0)), LineTo(pt(5.0, 6.0)), ClosePath],
+            &[ClosePath],
+            &[MoveTo(pt(1.0, 2.0))],
+        ];
+        for els in others {
+            assert!(ClosedRun::new(els).is_none(), "{els:?}");
+        }
+        // The chord sum is the walk's for these too, and for subpaths one
+        // after another, closed and open.
+        let several: [&[PathEl]; 3] = [
+            &[
+                MoveTo(pt(0.0, 0.0)),
+                LineTo(pt(10.0, 0.0)),
+                LineTo(pt(10.0, 7.0)),
+                ClosePath,
+                MoveTo(pt(20.0, 0.0)),
+                QuadTo(pt(25.0, 9.0), pt(31.0, 0.5)),
+                ClosePath,
+                LineTo(pt(22.0, -4.0)),
+            ],
+            others[1],
+            others[2],
+        ];
+        for els in several {
+            assert_eq!(chord_sum(els).to_bits(), walked(els).to_bits(), "{els:?}");
+        }
+        assert_eq!(chord_sum(&[]), 0.0);
+    }
+
+    /// The dilation's loops and the erosion's, of `contours` wound with
+    /// the fill on their right, at `w`: from one run of the band over both
+    /// sides, or from a run for each.
+    fn both_regions(contours: &[BezPath], join: Join, w: f64, one_run: bool) -> [Vec<BezPath>; 2] {
+        let base = BandParams {
+            join,
+            ..base_params(1e-3)
+        };
+        let plan = IndexPlan {
+            contours,
+            flat_tol: 1e-3,
+            join,
+            miter_limit: base.miter_limit,
+            join_thresh: base.join_thresh,
+            reach: w,
+        };
+        let specs: Vec<ContourSpec<'_>> = contours
+            .iter()
+            .map(|c| ContourSpec {
+                els: c.elements(),
+                fill_side: StrokeSide::Right,
+            })
+            .collect();
+        let mut index = SourceIndex::default();
+        let (mut l, mut r, mut s, mut sink) = (
+            BezPath::new(),
+            BezPath::new(),
+            [BezPath::new(), BezPath::new()],
+            BezPath::new(),
+        );
+        let mut work = RegionWork::default();
+        let mut build = |kind: RegionKind, offsets: Offsets| {
+            region_loops(
+                &specs, kind, &mut index, &plan, w, &base, 1e-3, offsets, &mut l, &mut r, &mut s,
+                &mut sink, &mut work,
+            )
+            .to_vec()
+        };
+        let (first, second) = if one_run {
+            (Offsets::Both, Offsets::Kept)
+        } else {
+            (Offsets::Own, Offsets::Own)
+        };
+        [
+            build(RegionKind::Dilation, first),
+            build(RegionKind::Erosion, second),
+        ]
+    }
+
+    /// One run of the band over both sides gives the dilation and the
+    /// erosion the raw offsets each has from a run of its own, so both
+    /// regions come out the same to the bit: at corners that turn either
+    /// way, under every join, on curves, with a hole, and at widths where
+    /// an offset collapses or the erosion is gone.
+    #[test]
+    fn one_band_run_serves_both_regions() {
+        let rect = Rect::new(0.0, 0.0, 80.0, 60.0).to_path(1e-9);
+        let circle = kurbo::Circle::new((0.0, 0.0), 50.0).to_path(1e-7);
+        let rounded = kurbo::RoundedRect::new(0.0, 0.0, 120.0, 40.0, 8.0).to_path(1e-3);
+        // Corners that turn towards the fill and away from it.
+        let mut star = BezPath::new();
+        for k in 0..10 {
+            let radius = if k % 2 == 0 { 60.0 } else { 25.0 };
+            let at = (radius * kurbo::Vec2::from_angle(f64::from(k) * core::f64::consts::PI / 5.0))
+                .to_point();
+            if k == 0 {
+                star.move_to(at);
+            } else {
+                star.line_to(at);
+            }
+        }
+        star.close_path();
+        // Two arcs between two sharp tips, one of them hollow.
+        let mut crescent = BezPath::new();
+        crescent.move_to((0.0, 0.0));
+        crescent.curve_to((40.0, -80.0), (160.0, -80.0), (200.0, 0.0));
+        crescent.curve_to((160.0, -30.0), (40.0, -30.0), (0.0, 0.0));
+        crescent.close_path();
+        let hole = kurbo::Circle::new((0.0, 0.0), 20.0)
+            .to_path(1e-7)
+            .reverse_subpaths();
+        let shapes = [
+            alloc::vec![rect],
+            alloc::vec![circle.clone()],
+            alloc::vec![rounded],
+            alloc::vec![star],
+            alloc::vec![crescent],
+            alloc::vec![circle, hole],
+        ];
+        let (mut grown, mut shrunk) = (0, 0);
+        for contours in &shapes {
+            for join in [Join::Miter, Join::Bevel, Join::Round] {
+                for w in [2.0, 8.0, 15.0, 30.0, 50.0] {
+                    let apart = both_regions(contours, join, w, false);
+                    let one_run = both_regions(contours, join, w, true);
+                    assert_eq!(one_run, apart, "{join:?} at {w}: {:?}", contours[0]);
+                    grown += usize::from(!apart[0].is_empty());
+                    shrunk += usize::from(!apart[1].is_empty());
+                }
+            }
+        }
+        assert_eq!(grown, 90, "every dilation is there");
+        assert!(shrunk >= 40, "most erosions are there: {shrunk}");
     }
 }

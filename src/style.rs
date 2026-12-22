@@ -93,9 +93,9 @@ pub struct DashStyle {
     /// roles as the pattern repeats.
     ///
     /// Entries must be finite and `>= 0` with a positive sum. Patterns that
-    /// violate this render solid; kurbo's raw `dash` would panic or hang on
-    /// them. So does a pattern that would cut the path into more than
-    /// [`MAX_DASHES`] dashes.
+    /// violate this render solid; kurbo's raw `dash` panicked or hung on
+    /// them up to 0.13.1. So does a pattern that would cut the path into
+    /// more than [`MAX_DASHES`] dashes.
     pub pattern: Dashes,
     /// Phase shift into the pattern, in path-length units. Any finite value;
     /// normalized like SVG's `stroke-dashoffset` (negative values wrap).
@@ -121,12 +121,13 @@ pub struct DashStyle {
     /// at a bevel's edge. Either way the dash stays inside the solid
     /// stroke. Square dots turn with the path through a corner too.
     ///
-    /// Known limitation: a pattern whose single dash swallows an entire
-    /// closed contour (dash length ≥ perimeter, zero gap) expands as an
-    /// unmasked ring. At widths beyond the local thickness it can cross the
-    /// fill boundary where a genuinely dashed or solid stroke would not.
-    /// Such a pattern means "not dashed"; drop `dash` instead to get the
-    /// solid construction.
+    /// A dash that goes all the way round a closed contour, being at least
+    /// as long as the contour, is the contour's whole stroke: at ordinary
+    /// widths, the solid stroke. Known limitation: it is expanded as a ring
+    /// on its own and not masked by the fill, so at widths beyond the local
+    /// thickness it can cross the fill boundary where a genuinely dashed
+    /// or solid stroke would not. Such a pattern means "not dashed"; drop
+    /// `dash` instead to get the solid construction.
     pub cap: Cap,
 }
 
