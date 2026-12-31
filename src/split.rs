@@ -74,6 +74,9 @@ pub(crate) struct SplitResult {
     /// The crossing vertices, meaning both strands' cut points. Used to
     /// suppress joins at crossing tips.
     pub crossing_points: Vec<Point>,
+    /// Whether crossings interleave, so that some were passed over and the
+    /// pieces may still cross themselves or each other.
+    pub tangled: bool,
 }
 
 /// The crossings of `segs`, each as the two `(segment, t)` cuts it makes,
@@ -355,6 +358,7 @@ pub(crate) fn split_self_intersections(
     // ---- assemble lobes (stack algorithm) ----
     let mut piece_of_arc: Vec<usize> = vec![usize::MAX; arcs.len()];
     let mut pieces: Vec<Vec<usize>> = Vec::new();
+    let mut tangled = false;
     {
         let mut chain: Vec<usize> = Vec::new();
         // crossing id -> position in chain where it was opened
@@ -370,6 +374,7 @@ pub(crate) fn split_self_intersections(
                 for o in open.iter_mut() {
                     if o.is_some_and(|m| m >= chain.len()) {
                         *o = None;
+                        tangled = true;
                     }
                 }
                 pieces.push(lobe);
@@ -387,6 +392,7 @@ pub(crate) fn split_self_intersections(
         pieces: Vec::with_capacity(pieces.len()),
         arcs: Vec::with_capacity(arcs.len()),
         crossing_points,
+        tangled,
     };
     for (pix, arc_ixs) in pieces.iter().enumerate() {
         let mut els = BezPath::new();
@@ -430,6 +436,94 @@ pub(crate) fn split_self_intersections(
     Some(out)
 }
 
+/// The closed `contour` as loops that do not cross themselves or each other.
+/// `None` where it is one already.
+///
+/// Where the contour crosses itself, each strand goes on along the other
+/// one. That leaves loops which touch at the crossings, run the way the
+/// contour does and cover all of it, however the crossings interleave.
+pub(crate) fn simple_loops(contour: &[PathEl], accuracy: f64) -> Option<Vec<BezPath>> {
+    let segs: Vec<PathSeg> = kurbo::segments(contour.iter().copied())
+        .filter(|s| !crate::math::is_degenerate(s))
+        .collect();
+    let bboxes: Vec<Rect> = segs.iter().map(crate::clip::control_box).collect();
+    let same = crate::normalize::RESOLUTION * crate::normalize::extent(contour);
+    let mut cuts: Vec<(usize, f64, usize)> = Vec::new();
+    let mut crossings = 0;
+    let mut cross = |(i, ti): (usize, f64), (j, tj): (usize, f64)| {
+        cuts.push((i, ti, crossings));
+        cuts.push((j, tj, crossings));
+        crossings += 1;
+    };
+    for (a, b) in collect_crossings(&segs, &bboxes, true, accuracy) {
+        // A curve that ends where it starts is no crossing of its own. If
+        // the contour goes on from there it is one of vertices, below.
+        if a.0 != b.0 || a.1 > T_EPS || b.1 < 1.0 - T_EPS {
+            cross(a, b);
+        }
+    }
+    for (i, j) in collect_revisits(&segs, true, (same * same).max(f64::MIN_POSITIVE)) {
+        cross((i, 1.0), (j, 1.0));
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    cuts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let n = cuts.len();
+    // The other cut of each crossing. The strand that arrives at a cut goes
+    // on from there.
+    let mut first = vec![usize::MAX; crossings];
+    let mut other = vec![usize::MAX; n];
+    for (k, &(_, _, c)) in cuts.iter().enumerate() {
+        if first[c] == usize::MAX {
+            first[c] = k;
+        } else {
+            other[k] = first[c];
+            other[first[c]] = k;
+        }
+    }
+    // The pieces from cut `k` to the next, round the contour.
+    let arc = |k: usize, out: &mut BezPath| {
+        let (i, ti, _) = cuts[k];
+        let (j, tj, _) = cuts[(k + 1) % n];
+        let mut put = |seg: usize, from: f64, to: f64| {
+            if to > from + T_EPS {
+                append_seg(out, segs[seg].subsegment(from..to));
+            }
+        };
+        if i == j && k + 1 < n {
+            put(i, ti, tj);
+            return;
+        }
+        put(i, ti, 1.0);
+        let mut s = (i + 1) % segs.len();
+        while s != j {
+            put(s, 0.0, 1.0);
+            s = (s + 1) % segs.len();
+        }
+        put(j, 0.0, tj);
+    };
+    let mut used = vec![false; n];
+    let mut loops = Vec::new();
+    for start in 0..n {
+        let mut path = BezPath::new();
+        let mut k = start;
+        while !core::mem::replace(&mut used[k], true) {
+            // Two cuts of one crossing are the same point to within
+            // rounding, and no segment is to lie between them.
+            end_at(&mut path, segs[cuts[k].0].eval(cuts[k].1));
+            arc(k, &mut path);
+            k = other[(k + 1) % n];
+        }
+        end_at(&mut path, segs[cuts[start].0].eval(cuts[start].1));
+        if path.elements().len() > 2 || path.segments().any(|s| !matches!(s, PathSeg::Line(_))) {
+            path.close();
+            loops.push(path);
+        }
+    }
+    Some(loops)
+}
+
 /// Self-intersection parameters of a single segment (cubic loops), flattened
 /// to a plain cut list. Used by the offset-region pruner.
 pub(crate) fn segment_self_intersection_params(seg: &PathSeg, accuracy: f64) -> Vec<f64> {
@@ -453,6 +547,30 @@ fn runs_one_way(seg: &PathSeg, dir: Vec2) -> bool {
             PathSeg::Quad(q) => ok(q.p1 - q.p0) && ok(q.p2 - q.p1),
             PathSeg::Cubic(c) => ok(c.p1 - c.p0) && ok(c.p2 - c.p1) && ok(c.p3 - c.p2),
         }
+}
+
+/// Whether a line along the chord of either segment has them on different
+/// sides, further than `same` apart. That settles most pairs whose boxes
+/// overlap, as those of two arcs of a ring do, and takes no solving.
+pub(crate) fn are_apart(a: &PathSeg, b: &PathSeg, same: f64) -> bool {
+    let across = |chord: Vec2| {
+        let span = |seg: &PathSeg| {
+            let at = |p: Point| chord.cross(p.to_vec2());
+            let (p, q) = (at(seg.start()), at(seg.end()));
+            let (lo, hi) = (p.min(q), p.max(q));
+            match seg {
+                PathSeg::Line(_) => (lo, hi),
+                PathSeg::Quad(quad) => (lo.min(at(quad.p1)), hi.max(at(quad.p1))),
+                PathSeg::Cubic(c) => {
+                    let (p, q) = (at(c.p1), at(c.p2));
+                    (lo.min(p).min(q), hi.max(p).max(q))
+                }
+            }
+        };
+        let ((a0, a1), (b0, b1)) = (span(a), span(b));
+        (b0 - a1).max(a0 - b1) > 2.0 * same * chord.hypot()
+    };
+    across(a.end() - a.start()) || across(b.end() - b.start())
 }
 
 /// Intersection parameters of two segments.
@@ -597,6 +715,18 @@ pub(crate) fn append_seg(path: &mut BezPath, seg: PathSeg) {
         PathSeg::Quad(q) => path.quad(q.p1, q.p2),
         PathSeg::Cubic(c) => path.curve(c.p1, c.p2, c.p3),
     }
+}
+
+/// Move the point `path` ends at to `p`.
+pub(crate) fn end_at(path: &mut BezPath, p: Point) {
+    let Some(last) = path.pop() else { return };
+    path.put(match last {
+        PathEl::MoveTo(_) => PathEl::MoveTo(p),
+        PathEl::LineTo(_) => PathEl::LineTo(p),
+        PathEl::QuadTo(p1, _) => PathEl::QuadTo(p1, p),
+        PathEl::CurveTo(p1, p2, _) => PathEl::CurveTo(p1, p2, p),
+        el => el,
+    });
 }
 
 /// Distance from a segment's control points to its chord (flatness).
@@ -1140,5 +1270,47 @@ mod tests {
             a0 * a1 < 0.0,
             "areas {a0} / {a1} should have opposite signs"
         );
+    }
+
+    /// Whatever way the crossings interleave, the loops are simple, go the
+    /// way the contour goes and are all of it.
+    #[test]
+    fn a_contour_comes_apart_into_simple_loops() {
+        let cases = [
+            ("bowtie", "M20,20 L140,110 L140,20 L20,110 Z", 2),
+            (
+                "tangle",
+                "M10,10 L120,100 L120,20 L20,90 L70,0 L90,120 Z",
+                0,
+            ),
+            (
+                "pretzel",
+                "M20,80 C20,10 120,10 110,60 C100,110 40,110 50,60 C60,10 140,10 150,80 \
+                 C150,130 20,130 20,80 Z",
+                0,
+            ),
+            ("loop", "M20,150 C200,20 0,20 180,150 Z", 2),
+        ];
+        for (name, d, n) in cases {
+            let path = BezPath::from_svg(d).unwrap();
+            let loops = simple_loops(path.elements(), 1e-6).expect(name);
+            assert!(n == 0 || loops.len() == n, "{name}: {} loops", loops.len());
+            let sum = |f: fn(&BezPath) -> f64| loops.iter().map(f).sum::<f64>();
+            assert!(
+                (sum(|l| l.area()) - path.area()).abs() < 1e-3,
+                "{name}: area"
+            );
+            let len = sum(|l| l.perimeter(1e-6)) - path.perimeter(1e-6);
+            assert!(len.abs() < 1e-3, "{name}: length off by {len}");
+            for l in &loops {
+                assert!(
+                    simple_loops(l.elements(), 1e-6).is_none(),
+                    "{name}: {:?}",
+                    l.elements()
+                );
+            }
+        }
+        let square = BezPath::from_svg("M0,0 H10 V10 H0 Z").unwrap();
+        assert!(simple_loops(square.elements(), 1e-6).is_none());
     }
 }

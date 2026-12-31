@@ -23,19 +23,21 @@
 //! for outside. One edge of a one-sided band is the source path exactly —
 //! the crate's shared-boundary guarantee, and the classic degenerate case
 //! for a Boolean. Those pieces are detected geometrically and treated as
-//! boundary: never cut, always kept, and excluded from the spliced fill
-//! boundary, so the coincidence never reaches the intersection search.
+//! boundary: kept or dropped by the side the band is on, each stretch of the
+//! boundary once, and excluded from the spliced fill boundary, so the
+//! coincidence never reaches the intersection search.
 
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 
 use kurbo::{
     BezPath, CubicBez, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, QuadBez, Rect,
-    Shape, Vec2,
+    Shape, Size, Vec2,
 };
 
 use crate::broad::overlaps;
 use crate::expand::Draw;
+use crate::orient::BandWinding;
 use crate::region::SourceIndex;
 use crate::split::{self, append_seg};
 
@@ -52,6 +54,14 @@ pub(crate) struct ClipSource {
     /// exactly on the source path.
     segs: Vec<PathSeg>,
     bboxes: Vec<Rect>,
+    /// Each curve in eighths with their boxes, once asked for. A long curve's
+    /// own box holds much that the curve goes nowhere near.
+    eighths: Vec<OnceCell<[(PathSeg, Rect); 8]>>,
+    /// Each contour's box, and a point on it.
+    contours: Vec<(Rect, Point)>,
+    /// The width of the narrowest contour and the height of the lowest: a
+    /// band smaller than that goes over none of them.
+    least: Size,
     index: SourceIndex,
     /// Radius within which a point counts as lying *on* the fill boundary.
     eps: f64,
@@ -94,6 +104,20 @@ impl ClipSource {
         // strictly conservative, and this is only a candidate filter.
         self.bboxes.clear();
         self.bboxes.extend(self.segs.iter().map(control_box));
+        self.eighths.clear();
+        self.eighths.resize_with(self.segs.len(), OnceCell::new);
+        self.contours.clear();
+        self.contours.extend(
+            contours
+                .iter()
+                .map(|c| (c.control_box(), crate::normalize::start_point(c.elements()))),
+        );
+        self.least = self
+            .contours
+            .iter()
+            .map(|(bbox, _)| bbox.size())
+            .reduce(|a, b| Size::new(a.width.min(b.width), a.height.min(b.height)))
+            .unwrap_or_default();
         // The index is flattened, so a point exactly on the source curve can
         // read up to one flattening tolerance away from it. Twice that is
         // room enough, and no more is wanted: whatever lies within this
@@ -110,6 +134,58 @@ impl ClipSource {
 
     fn filled(&self, p: Point) -> bool {
         self.index.winding(p) != 0
+    }
+
+    /// Segment `i` in eighths. A line is not cut up: its box and its ends
+    /// say all there is to know.
+    fn eighths(&self, i: usize) -> Option<&[(PathSeg, Rect); 8]> {
+        let seg = &self.segs[i];
+        if let PathSeg::Line(_) = seg {
+            return None;
+        }
+        Some(self.eighths[i].get_or_init(|| {
+            core::array::from_fn(|k| {
+                let piece = seg.subsegment(k as f64 / 8.0..(k + 1) as f64 / 8.0);
+                (piece, control_box(&piece))
+            })
+        }))
+    }
+
+    /// Whether segment `i`, whose box meets `rect`, comes near it itself.
+    fn comes_near(&self, i: usize, rect: Rect, accuracy: f64) -> bool {
+        self.eighths(i).is_none_or(|eighths| {
+            eighths
+                .iter()
+                .any(|(_, b)| overlaps(*b, rect, 2.0 * accuracy.max(self.eps)))
+        })
+    }
+
+    /// Where `s`, with the control box `bounds`, crosses segment `i`: the
+    /// parameters on both, to `out`. The search starts from the eighths of
+    /// the segment that `s` can cross at all.
+    fn crossings(
+        &self,
+        s: &PathSeg,
+        bounds: Rect,
+        i: usize,
+        accuracy: f64,
+        out: &mut Vec<(f64, f64)>,
+    ) {
+        out.clear();
+        let search = |b: &PathSeg| split::segment_pair_params(s, b, false, false, accuracy);
+        let Some(eighths) = self.eighths(i) else {
+            out.extend(search(&self.segs[i]));
+            return;
+        };
+        for (k, (piece, b)) in eighths.iter().enumerate() {
+            if overlaps(*b, bounds, accuracy) && !split::are_apart(s, piece, self.eps) {
+                out.extend(
+                    search(piece)
+                        .into_iter()
+                        .map(|(ta, tb)| (ta, (k as f64 + tb) / 8.0)),
+                );
+            }
+        }
     }
 }
 
@@ -137,20 +213,28 @@ pub(crate) struct ClipWork {
     ids: Vec<u32>,
     /// What cutting a loop takes: the fill's segments near it, the loop
     /// split at the fill's vertices with the flags of its pieces, the cuts
-    /// of each loop piece and of each fill segment, one segment's pieces,
-    /// the loop pieces' boxes, the pieces that survive, and the chaining
-    /// of those into loops.
+    /// of each loop piece and of each fill segment, the points where the two
+    /// cross, one segment's pieces, the loop pieces' boxes, the pieces that
+    /// survive, those of them that are the band's shared edge, and the
+    /// chaining into loops.
     cand: Vec<usize>,
     split_segs: Vec<PathSeg>,
     split_bnd: Vec<bool>,
     split_ok: Vec<bool>,
     lcuts: Vec<Vec<f64>>,
     scuts: Vec<Vec<f64>>,
+    hits: Vec<Point>,
     subs: Vec<PathSeg>,
     lboxes: Vec<Rect>,
     pieces: Vec<PathSeg>,
+    shared: Vec<PathSeg>,
     used: Vec<bool>,
     chain: BezPath,
+    order: Vec<(f64, u32)>,
+    /// The winding of the loop, which every piece is asked about.
+    turns: BandWinding,
+    /// Where one of its pieces crosses one segment of the fill.
+    found: Vec<(f64, f64)>,
 }
 
 /// `n` empty lists at the front of `lists`, which keeps what it holds.
@@ -385,9 +469,25 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// Mask the expansion of one dash (or dot) by the fill, appending to `out`.
+/// How closely a band is looked at.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// A band on one side of the path, with the path for an edge. Samples
+    /// tell whether it leaves the fill at all, and most do not.
+    Quick,
+    /// A band that may lie on both sides of the path, or on a path whose
+    /// contours are not the outline of the fill. The boundary runs through
+    /// it as a rule, or thin parts of the fill do.
+    Close,
+    /// The band to both sides of a contour all the way round, as
+    /// [`clip_ring`] takes it.
+    Ring,
+}
+
+/// Mask the expansion of one dash by the fill, appending to `out`.
 pub(crate) fn clip_band(
     band: &BezPath,
+    look: Look,
     src: &ClipSource,
     keep_inside: bool,
     accuracy: f64,
@@ -396,8 +496,9 @@ pub(crate) fn clip_band(
 ) {
     let loops = || crate::normalize::subpaths(band.elements());
     // Nested loops are a winding pair that only makes sense together: a
-    // gap-free dash expands to a ring. Masking them independently would
-    // break the pair, so such output passes through untouched.
+    // dash all the way round a contour expands to a ring, where it is not
+    // given the solid construction (see `ctx`). Masking them independently
+    // would break the pair, so such output passes through untouched.
     if loops().nth(1).is_some() {
         let boxes = &mut work.boxes;
         boxes.clear();
@@ -409,13 +510,59 @@ pub(crate) fn clip_band(
             return;
         }
     }
-    for els in loops() {
-        clip_loop(els, src, keep_inside, accuracy, work, out);
+    clip_each(band, look, src, keep_inside, accuracy, work, out);
+}
+
+/// Mask loops that have nothing to do with each other by the fill, each by
+/// itself, appending to `out`: the dots of a stroke, which may overlap.
+pub(crate) fn clip_each(
+    loops: &BezPath,
+    look: Look,
+    src: &ClipSource,
+    keep_inside: bool,
+    accuracy: f64,
+    work: &mut ClipWork,
+    out: &mut BezPath,
+) {
+    for els in crate::normalize::subpaths(loops.elements()) {
+        clip_loop(els, look, src, keep_inside, accuracy, work, out);
     }
 }
 
+/// Mask a contour's whole band by the fill, appending to `out`.
+///
+/// `ring` is the band to both sides of the contour, as the region
+/// construction gives it: loops that do not cross and that together wind
+/// once round what the band covers. They are masked as one, so a hole in
+/// the band stays a hole. The contour itself runs inside the band and is
+/// where the mask cuts it, whether or not a loop crosses the fill boundary
+/// anywhere.
+pub(crate) fn clip_ring(
+    ring: &BezPath,
+    src: &ClipSource,
+    keep_inside: bool,
+    accuracy: f64,
+    work: &mut ClipWork,
+    out: &mut BezPath,
+) {
+    if !ring.elements().is_empty() {
+        clip_loop(
+            ring.elements(),
+            Look::Ring,
+            src,
+            keep_inside,
+            accuracy,
+            work,
+            out,
+        );
+    }
+}
+
+/// Mask the band outlined by `els`: one loop, which may fold over itself,
+/// or the loops of a ring, which do not cross.
 fn clip_loop(
     els: &[PathEl],
+    look: Look,
     src: &ClipSource,
     keep_inside: bool,
     accuracy: f64,
@@ -435,11 +582,16 @@ fn clip_loop(
         split_ok,
         lcuts,
         scuts,
+        hits,
         subs,
         lboxes,
         pieces,
+        shared,
         used,
         chain,
+        order,
+        turns,
+        found,
         ..
     } = work;
     l.truncate(0);
@@ -469,6 +621,34 @@ fn clip_loop(
         .unwrap_or(Rect::ZERO);
     let probe = Probe::new(src, bounds, accuracy.max(src.eps), ids, nearby);
     let probe = &probe;
+    // A band to both sides of an edge inside the fill has none of the
+    // boundary near it as a rule: all of it is in or out.
+    if look != Look::Quick && probe.is_box_clear(bounds, accuracy) {
+        if probe.filled(bounds.center()) == keep_inside {
+            out.extend(l.iter());
+        }
+        return;
+    }
+    // A straight dash to both sides of the path is convex, and most of them
+    // have one straight edge of the fill in reach, their own, or none.
+    let convex = look == Look::Close && is_convex(lsegs);
+    if convex {
+        cand.clear();
+        cand.extend((0..src.segs.len()).filter(|&i| overlaps(src.bboxes[i], bounds, accuracy)));
+        if cut_by_line(
+            l,
+            lsegs,
+            bounds,
+            src,
+            cand,
+            keep_inside,
+            accuracy,
+            pieces,
+            out,
+        ) {
+            return;
+        }
+    }
 
     // Band pieces lying on the fill boundary: the shared edge of a
     // one-sided band. They are never intersected, since the coincidence
@@ -531,7 +711,25 @@ fn clip_loop(
     // Clip only when the band leaves the mask by more than the accuracy
     // asked for. That keeps the animated-dash path fast at display
     // tolerances and still tightens up as the caller asks for precision.
-    let needs_clip = !on_bnd_ok.iter().all(|ok| *ok)
+    //
+    // A contour that lies wholly within the band is not met by its edge at
+    // all: a hole near the outline, under a band wide enough to go over it.
+    // A ring always goes over its own.
+    let swallows = look == Look::Ring
+        || (src.contours.len() > 1 || look == Look::Close)
+            && bounds.width() >= src.least.width
+            && bounds.height() >= src.least.height
+            && src.contours.iter().any(|&(bbox, p)| {
+                bounds.contains_rect(bbox)
+                    && crate::orient::winding(l.elements(), p) != 0
+                    && !lsegs.iter().any(|s| meets_at(s, p, src.eps).is_some())
+            });
+    // The samples taken here can step over a part of the fill, or a gap in it,
+    // that is thinner than they lie apart, which a close look does not leave
+    // to them.
+    let needs_clip = swallows
+        || look == Look::Close
+        || !on_bnd_ok.iter().all(|ok| *ok)
         || lsegs
             .iter()
             .zip(on_bnd)
@@ -544,9 +742,18 @@ fn clip_loop(
     // Only a band that gets cut needs its exact box. Computing it solves
     // for the extrema of every segment, so it waits until here.
     let lbb = l.bounding_box();
-    cand.clear();
-    cand.extend((0..src.segs.len()).filter(|&i| overlaps(src.bboxes[i], lbb, accuracy)));
+    if convex {
+        cand.retain(|&i| overlaps(src.bboxes[i], lbb, accuracy));
+    } else {
+        cand.clear();
+        cand.extend((0..src.segs.len()).filter(|&i| overlaps(src.bboxes[i], lbb, accuracy)));
+    }
+    if look != Look::Quick {
+        cand.retain(|&i| src.comes_near(i, lbb, accuracy));
+    }
     let cand: &[usize] = cand;
+    turns.rebuild(lsegs);
+    let turns: &BandWinding = turns;
 
     // A band edge can lie on the fill boundary for part of its length and
     // then leave it: a square cap on a one-sided dash that ends just short
@@ -578,38 +785,135 @@ fn clip_loop(
     let lcuts = emptied(lcuts, lsegs.len());
     let scuts = emptied(scuts, cand.len());
     let mut crossed = false;
+    // A close look is taken at every band, near a crossing or not, and most
+    // of the pairs whose boxes overlap are nowhere near each other.
+    let apart = |a: &PathSeg, b: &PathSeg| look != Look::Quick && split::are_apart(a, b, src.eps);
+    hits.clear();
     for (li, ls) in lsegs.iter().enumerate() {
         if on_bnd[li] {
             continue;
         }
         let lb = control_box(ls);
         for (ci, &si) in cand.iter().enumerate() {
-            if !overlaps(src.bboxes[si], lb, accuracy) {
+            if !overlaps(src.bboxes[si], lb, accuracy) || apart(ls, &src.segs[si]) {
                 continue;
             }
-            for (ta, tb) in split::segment_pair_params(ls, &src.segs[si], false, false, accuracy) {
+            let mut meet = |ta: f64, tb: f64| {
                 lcuts[li].push(ta);
                 scuts[ci].push(tb);
-                crossed = true;
+                hits.push(src.segs[si].eval(tb));
+                // A round cap ends on the path, and touches it there. That
+                // is no crossing unless the boundary goes on into the band,
+                // which is looked at below.
+                let touch =
+                    look == Look::Close && !(split::T_EPS..=1.0 - split::T_EPS).contains(&ta);
+                crossed |= !touch;
+            };
+            let direct = match &src.segs[si] {
+                PathSeg::Line(edge) if convex => meets_line(ls, edge),
+                _ => None,
+            };
+            if let Some(hit) = direct {
+                if let Some((ta, tb)) = hit {
+                    meet(ta, tb);
+                }
+                continue;
+            }
+            if look == Look::Quick {
+                for (ta, tb) in
+                    split::segment_pair_params(ls, &src.segs[si], false, false, accuracy)
+                {
+                    meet(ta, tb);
+                }
+            } else {
+                src.crossings(ls, lb, si, accuracy, found);
+                for &(ta, tb) in found.iter() {
+                    meet(ta, tb);
+                }
             }
         }
     }
 
-    if !crossed && on_bnd_ok.iter().all(|ok| *ok) {
+    if !crossed && look == Look::Close {
+        crossed = scuts.iter_mut().enumerate().any(|(ci, ts)| {
+            if ts.is_empty() {
+                return false;
+            }
+            split::clean_cuts(ts);
+            subs.clear();
+            split::subdivide_into(&src.segs[cand[ci]], ts, subs);
+            subs.iter().any(|piece| {
+                let m = piece.eval(0.5);
+                lbb.contains(m)
+                    && turns.at(m) != 0
+                    && !lsegs
+                        .iter()
+                        .zip(on_bnd)
+                        .any(|(s, b)| *b && meets_at(s, m, src.eps).is_some())
+            })
+        });
+    }
+
+    if !crossed && !swallows && on_bnd_ok.iter().all(|ok| *ok) {
         // The band meets the fill boundary only along its shared edge and
         // sits on the masked side of it, so it lies wholly inside the mask:
         // keep or drop it whole. A band swallowed by another contour's fill
         // has no crossings either, which is why this tests the side rather
         // than keeping unconditionally.
-        let side_ok = lsegs
+        let mut sides = lsegs
             .iter()
             .zip(on_bnd)
-            .find(|(_, b)| !**b)
-            .is_none_or(|(s, _)| src.filled(s.eval(0.5)) == keep_inside);
-        if side_ok {
-            out.extend(l.iter());
+            .filter(|(_, b)| !**b)
+            .map(|(s, _)| src.filled(s.eval(0.5)) == keep_inside);
+        let side_ok = sides.next().unwrap_or(true);
+        if look != Look::Close || sides.all(|ok| ok == side_ok) {
+            if side_ok {
+                out.extend(l.iter());
+            }
+            return;
         }
-        return;
+    }
+
+    // A band that is cut by less than half the accuracy is left as it is,
+    // close look or not. Beside a curve that bends towards it a round cap goes over
+    // the path by a hair as a rule. Between its crossings each piece of the
+    // outline is on one side, which its middle tells, and it strays furthest
+    // there or at a corner of the band, where it ends. The boundary inside
+    // the band is looked at the same way, since a gap in the fill can be
+    // wider in there than where it comes in.
+    //
+    // Straight edges are not grazed, only crossed.
+    let bent = || {
+        cand.iter()
+            .any(|&i| !matches!(src.segs[i], PathSeg::Line(_)))
+    };
+    if look == Look::Close && !swallows && on_bnd_ok.iter().all(|ok| *ok) && bent() {
+        type Test<'t> = &'t dyn Fn(Point) -> bool;
+        let mut trifling = |ts: &mut Vec<f64>, seg: &PathSeg, fits: Test<'_>, near: Test<'_>| {
+            split::clean_cuts(ts);
+            subs.clear();
+            split::subdivide_into(seg, ts, subs);
+            subs.iter().all(|piece| {
+                fits(piece.eval(0.5)) || [0.5, 0.0, 1.0].iter().all(|&t| near(piece.eval(t)))
+            })
+        };
+        let kept = |m: Point| src.filled(m) == keep_inside;
+        let hair = 0.5 * accuracy;
+        let by_boundary = |p: Point| probe.within(p, hair * hair);
+        let off_band = |m: Point| !lbb.contains(m) || turns.at(m) == 0;
+        let by_outline = |p: Point| lsegs.iter().any(|s| meets_at(s, p, hair).is_some());
+        if lsegs
+            .iter()
+            .enumerate()
+            .all(|(li, s)| on_bnd[li] || trifling(&mut lcuts[li], s, &kept, &by_boundary))
+            && cand
+                .iter()
+                .enumerate()
+                .all(|(ci, &si)| trifling(&mut scuts[ci], &src.segs[si], &off_band, &by_outline))
+        {
+            out.extend(l.iter());
+            return;
+        }
     }
 
     // Cut the fill boundary at the ends of the band's shared edge too, so
@@ -621,9 +925,8 @@ fn clip_loop(
         for t in [0.0, 1.0] {
             let p = ls.eval(t);
             for (ci, &si) in cand.iter().enumerate() {
-                let near = src.segs[si].nearest(p, 1e-9);
-                if near.distance_sq <= src.eps * src.eps {
-                    scuts[ci].push(near.t);
+                if let Some(t) = meets_at(&src.segs[si], p, src.eps) {
+                    scuts[ci].push(t);
                 }
             }
         }
@@ -632,21 +935,29 @@ fn clip_loop(
     // Also cut the band where it crosses itself, so that each piece is
     // either all band boundary or all inside the band: `band_boundary`
     // judges a piece by its middle. Only a band that folds over itself has
-    // such crossings.
-    let n = lsegs.len();
+    // such crossings, and neither a ring nor a convex band does.
+    let close = look == Look::Close;
+    let n = if look == Look::Ring || convex {
+        0
+    } else {
+        lsegs.len()
+    };
     lboxes.clear();
     lboxes.extend(lsegs.iter().map(control_box));
     for i in 0..n {
-        if on_bnd[i] {
+        if on_bnd[i] && !close {
             continue;
         }
         lcuts[i].extend(split::segment_self_intersection_params(&lsegs[i], accuracy));
         for j in i + 1..n {
-            if on_bnd[j] || !overlaps(lboxes[i], lboxes[j], accuracy) {
+            if (on_bnd[j] && !close) || !overlaps(lboxes[i], lboxes[j], accuracy) {
                 continue;
             }
             let next = j == i + 1;
             let wrap = i == 0 && j == n - 1;
+            if !next && !wrap && apart(&lsegs[i], &lsegs[j]) {
+                continue;
+            }
             for (ta, tb) in split::segment_pair_params(&lsegs[i], &lsegs[j], next, wrap, accuracy) {
                 lcuts[i].push(ta);
                 lcuts[j].push(tb);
@@ -655,14 +966,128 @@ fn clip_loop(
     }
 
     // --- classify ---
+    shared.clear();
     // How far beside a band piece to look for paint: far above rounding,
     // far below any band worth drawing.
     let beside = 1e-6 * lbb.size().max_side();
+    // Nor does a convex band paint both sides of its outline anywhere.
+    let outline_piece = |piece: PathSeg| {
+        if convex {
+            Some(piece)
+        } else {
+            band_boundary(turns, piece, beside)
+        }
+    };
     pieces.clear();
+    // A band to both sides of the path has edges along it only where it
+    // folds: on the inside of a corner its outline goes by the vertex, along
+    // the path, and is wound twice there. Such a fold is no edge of the
+    // band, and what runs along it is the fill boundary's own to close. Past
+    // the end of the band the same line can be an edge. So these are cut
+    // like the others, and judged a piece at a time.
+    let mut edges: Vec<PathSeg> = Vec::new();
+    if close {
+        for (li, ls) in lsegs.iter().enumerate().filter(|&(li, _)| on_bnd[li]) {
+            split::clean_cuts(&mut lcuts[li]);
+            subs.clear();
+            split::subdivide_into(ls, &lcuts[li], subs);
+            for piece in subs.iter() {
+                for t in [0.0, 1.0] {
+                    let p = piece.eval(t);
+                    for (ci, &si) in cand.iter().enumerate() {
+                        if let Some(t) = meets_at(&src.segs[si], p, src.eps) {
+                            scuts[ci].push(t);
+                        }
+                    }
+                }
+                if let Some(edge) = outline_piece(*piece) {
+                    edges.push(edge);
+                    if interior_masked(&edge) {
+                        pieces.push(edge);
+                    }
+                }
+            }
+        }
+    }
+    // The band is not beside its shared edge all the way where the rest of
+    // its outline crosses that edge. At a sharp corner the inner edge leaves
+    // the fill across one side and comes back across it, and between the two
+    // there is no band along that side. Kept whole, the side carried the
+    // chaining past both crossings, and the dash filled what lies outside
+    // the corner's far side.
+    let mut strays = false;
+    for (li, ls) in lsegs.iter().enumerate() {
+        if on_bnd[li] && on_bnd_ok[li] {
+            let reach = lboxes[li].inflate(src.eps, src.eps);
+            for &p in hits.iter().filter(|&&p| reach.contains(p)) {
+                let at_end = (p - ls.start()).hypot().min((p - ls.end()).hypot()) <= src.eps;
+                if at_end {
+                    continue;
+                }
+                if let Some(t) = meets_at(ls, p, src.eps) {
+                    lcuts[li].push(t);
+                    strays = true;
+                }
+            }
+        }
+    }
+    // Whether any of the band's outline on the fill boundary was not kept.
+    let mut turned_down = false;
     for (li, ls) in lsegs.iter().enumerate() {
         if on_bnd[li] {
-            if on_bnd_ok[li] {
+            if close {
+                continue;
+            }
+            if !on_bnd_ok[li] {
+                turned_down = true;
+                continue;
+            }
+            // The band can also run along one stretch of the boundary twice.
+            // Past a corner whose next side is shorter than the band is
+            // wide, its inner edge goes back to the corner, and where it
+            // does so along the first side it follows the path a second
+            // time, the same way round. The mask has one edge there. With
+            // both copies kept, the chaining found two pieces to follow
+            // one, and joined the ends of the dash straight across the
+            // outside of the fill.
+            let copies = || {
+                (0..n)
+                    .filter(|&j| j != li && on_bnd[j] && on_bnd_ok[j])
+                    .filter(|&j| overlaps(lboxes[li], lboxes[j], src.eps))
+                    .map(|j| &lsegs[j])
+            };
+            let cuts = &mut lcuts[li];
+            for p in copies().flat_map(|s| [s.start(), s.end()]) {
+                cuts.extend(meets_at(ls, p, src.eps));
+            }
+            split::clean_cuts(cuts);
+            subs.clear();
+            split::subdivide_into(ls, cuts, subs);
+            let copied = |sub: &PathSeg| copies().any(|s| runs_along(sub, s, src.eps));
+            if !strays && !subs.iter().any(copied) {
+                shared.push(*ls);
                 pieces.push(*ls);
+                continue;
+            }
+            // So keep each stretch that has the band on its right, once.
+            // Which copy goes and which stays is for the band's winding to
+            // say, since a band that has folded over itself can wind the
+            // other way beside a part of one.
+            let whole = subs.len();
+            subs.retain(|sub| {
+                if shared.iter().any(|s| runs_along(sub, s, src.eps)) {
+                    return false;
+                }
+                let beside_band = turns.at(off_middle(sub, beside)) != 0;
+                turned_down |= !beside_band;
+                beside_band
+            });
+            if subs.len() == whole {
+                shared.push(*ls);
+                pieces.push(*ls);
+            } else {
+                shared.extend_from_slice(subs);
+                pieces.extend_from_slice(subs);
             }
             continue;
         }
@@ -671,7 +1096,7 @@ fn clip_loop(
         split::subdivide_into(ls, &lcuts[li], subs);
         for &piece in subs.iter() {
             if src.filled(piece.eval(0.5)) == keep_inside {
-                pieces.extend(band_boundary(l.elements(), piece, beside));
+                pieces.extend(outline_piece(piece));
             }
         }
     }
@@ -683,7 +1108,8 @@ fn clip_loop(
         split::subdivide_into(&src.segs[si], &scuts[ci], subs);
         for &piece in subs.iter() {
             let m = piece.eval(0.5);
-            if crate::orient::winding(l.elements(), m) == 0 {
+            let in_band = lbb.inflate(accuracy, accuracy).contains(m) && turns.at(m) != 0;
+            if !in_band && !turned_down {
                 continue;
             }
             // Skip the stretch the band already carries as its shared edge.
@@ -699,18 +1125,325 @@ fn clip_loop(
             // lost that stretch and cut the corner: 3 or 4 units² gone for
             // as long as the dash end stayed there.
             let reach = src.eps.min(0.25 * (piece.end() - piece.start()).hypot());
-            if lsegs
-                .iter()
-                .zip(on_bnd)
-                .any(|(s, b)| *b && s.nearest(m, 1e-9).distance_sq <= reach * reach)
-            {
+            let on = |s: &PathSeg| meets_at(s, m, reach).is_some();
+            if shared.iter().chain(&edges).any(on) {
+                continue;
+            }
+            // A piece of the band's outline that lies here and was turned
+            // down carries nothing: beside it, the band is on the side the
+            // mask cuts away. It can be on the other side as well, and then
+            // this is where the mask cuts it. A square cap past a
+            // self-crossing does that, one side of it running on along the
+            // path while the rest of the band goes over it. The middle is
+            // on the band's outline here, so ask beside it. An edge with
+            // fill on both sides, as where a contour overlaps itself, cuts
+            // nothing.
+            let on_outline = turned_down && lsegs.iter().zip(on_bnd).any(|(s, b)| *b && on(s));
+            let wanted = if on_outline {
+                let (void, fill) = (off_middle(&piece, -src.eps), off_middle(&piece, src.eps));
+                let kept = if keep_inside { fill } else { void };
+                !src.filled(void) && turns.at(kept) != 0
+            } else {
+                in_band
+            };
+            if !wanted {
                 continue;
             }
             pieces.push(if keep_inside { piece } else { reverse(piece) });
         }
     }
 
-    stitch(pieces, accuracy, used, chain, out);
+    stitch(pieces, accuracy, used, order, chain, out);
+}
+
+/// The control points of `seg` after its first, repeated to fill up.
+fn legs(seg: &PathSeg) -> [Point; 3] {
+    match *seg {
+        PathSeg::Line(l) => [l.p1; 3],
+        PathSeg::Quad(q) => [q.p1, q.p2, q.p2],
+        PathSeg::Cubic(c) => [c.p1, c.p2, c.p3],
+    }
+}
+
+/// Whether the closed loop `segs`, wound clockwise, is convex: its control
+/// polygon only ever turns right, and goes round once. Turns to the left by
+/// rounding do not count, nor do legs too short to have a direction.
+fn is_convex(segs: &[PathSeg]) -> bool {
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    let mut at = first.start();
+    let (mut before, mut start): (Option<Vec2>, Option<Vec2>) = (None, None);
+    let mut turns_back = 0;
+    let mut follows = |a: Vec2, b: Vec2| {
+        turns_back += u32::from((a.x < 0.0) != (b.x < 0.0));
+        a.cross(b) >= -SIDELESS * a.hypot() * b.hypot() && (a.cross(b) > 0.0 || a.dot(b) > 0.0)
+    };
+    for p in segs.iter().flat_map(legs) {
+        let leg = p - at;
+        if leg.hypot() <= SIDELESS * (1.0 + at.to_vec2().hypot()) {
+            continue;
+        }
+        if before.is_some_and(|b| !follows(b, leg)) {
+            return false;
+        }
+        (before, at) = (Some(leg), p);
+        start = start.or(before);
+    }
+    match (before, start) {
+        // Once round turns back twice in `x`, and more often is more rounds.
+        (Some(last), Some(start)) => follows(last, start) && turns_back == 2,
+        _ => false,
+    }
+}
+
+/// Mask a convex band that no edge of the fill comes near, or one straight
+/// one that goes all the way across, appending to `out`. `cand` are the
+/// fill's segments near `bounds`. Returns `false`, with nothing done, where
+/// the band does not lie like that.
+///
+/// The fill is then one thing all along either side of that edge, and a
+/// point of the band on each side tells what. What is left of the band is
+/// its half on one side of a line, and none of the searches the mask takes
+/// in general are needed for that. They were three quarters of what a dashed
+/// pentagram cost, whose edges have the fill on both sides in the middle, so
+/// that all its dashes reach to both sides of the path.
+#[allow(clippy::too_many_arguments)]
+fn cut_by_line(
+    l: &BezPath,
+    lsegs: &[PathSeg],
+    bounds: Rect,
+    src: &ClipSource,
+    cand: &[usize],
+    keep_inside: bool,
+    accuracy: f64,
+    pieces: &mut Vec<PathSeg>,
+    out: &mut BezPath,
+) -> bool {
+    let mut edge = None;
+    for seg in cand.iter().map(|&i| &src.segs[i]) {
+        if goes_by(seg, lsegs, accuracy) {
+            continue;
+        }
+        match *seg {
+            PathSeg::Line(line) if edge.is_none() => edge = Some(line),
+            _ => return false,
+        }
+    }
+    let Some(edge) = edge else {
+        // A point of the outline does for all of the band.
+        if src.filled(lsegs[0].start()) == keep_inside {
+            out.extend(l.iter());
+        }
+        return true;
+    };
+    let len = edge.length();
+    if len <= 0.0 {
+        return false;
+    }
+    let along = (edge.p1 - edge.p0) / len;
+    let right = along.turn_90();
+    let off = |p: Point| right.dot(p - edge.p0);
+    // A round cap is two arcs as a rule, which meet on the path to within
+    // rounding, and so on this edge.
+    let noise = SIDELESS * (1.0 + bounds.size().max_side() + edge.p0.to_vec2().hypot());
+    let snapped = |p: Point| if off(p).abs() <= noise { 0.0 } else { off(p) };
+
+    // The outline goes over to the right of the edge once and back once. In
+    // `pieces`, cut there, those are the indices each run starts at, with
+    // the corner farthest from the edge on its side.
+    pieces.clear();
+    let mut runs: [Option<usize>; 2] = [None, None];
+    let mut far = [(0.0, Point::ZERO); 2];
+    let (mut first, mut last) = (None, None);
+    let mut push = |seg: PathSeg, on_right: bool| {
+        let side = usize::from(!on_right);
+        if last.is_some_and(|was| was != side) && runs[side].replace(pieces.len()).is_some() {
+            return false;
+        }
+        for p in [seg.start(), seg.end()] {
+            if off(p).abs() > far[side].0 {
+                far[side] = (off(p).abs(), p);
+            }
+        }
+        (first, last) = (first.or(Some(side)), Some(side));
+        pieces.push(seg);
+        true
+    };
+    for seg in lsegs {
+        let start = snapped(seg.start());
+        let (mut lo, mut hi) = (start, start);
+        for p in legs(seg) {
+            (lo, hi) = (lo.min(snapped(p)), hi.max(snapped(p)));
+        }
+        let end = snapped(seg.end());
+        let done = if lo >= 0.0 && hi > 0.0 {
+            push(*seg, true)
+        } else if hi <= 0.0 && lo < 0.0 {
+            push(*seg, false)
+        } else if start * end < 0.0 {
+            let t = goes_over(seg, off, start, end);
+            push(seg.subsegment(0.0..t), start > 0.0) && push(seg.subsegment(t..1.0), end > 0.0)
+        } else {
+            false
+        };
+        if !done {
+            return false;
+        }
+    }
+    // The run the outline sets out on, if it comes back to it, starts later
+    // on, and otherwise at the start.
+    if first != last {
+        if let Some(side) = first {
+            if runs[side].replace(0).is_some() {
+                return false;
+            }
+        }
+    }
+    let [Some(to_right), Some(to_left)] = runs else {
+        return false;
+    };
+    // The band is on the right of its outline, so the outline comes over to
+    // the right further along the edge than it goes back. The edge has to
+    // reach past both.
+    let on_edge = |p: Point| p - off(p) * right;
+    let (over, back) = (
+        on_edge(pieces[to_right].start()),
+        on_edge(pieces[to_left].start()),
+    );
+    let (t0, t1) = (
+        along.dot(back - edge.p0) / len,
+        along.dot(over - edge.p0) / len,
+    );
+    if !(0.0 < t0 && t0 < t1 && t1 < 1.0) || far.iter().any(|(d, _)| *d <= 4.0 * src.eps) {
+        return false;
+    }
+
+    let kept = far.map(|(_, p)| {
+        let inside = (over.to_vec2() + back.to_vec2() + p.to_vec2()) / 3.0;
+        src.filled(inside.to_point()) == keep_inside
+    });
+    let (from, to, start, end) = match kept {
+        // An edge with the same on both sides is no edge of the fill.
+        [true, true] => {
+            out.extend(l.iter());
+            return true;
+        }
+        [false, false] => return true,
+        [true, false] => (to_right, to_left, over, back),
+        [false, true] => (to_left, to_right, back, over),
+    };
+    out.move_to(start);
+    let n = pieces.len();
+    let count = (to + n - from) % n;
+    for k in 0..count {
+        split::append_seg(out, pieces[(from + k) % n]);
+    }
+    split::end_at(out, end);
+    out.close_path();
+    true
+}
+
+/// Where a segment of a convex band goes over a line, given how far from it
+/// a point is, and that for the segment's two ends, which lie on different
+/// sides. Being convex the band goes over it nowhere else in the segment.
+fn goes_over(seg: &PathSeg, off: impl Fn(Point) -> f64, start: f64, end: f64) -> f64 {
+    if let PathSeg::Line(_) = seg {
+        return start / (start - end);
+    }
+    let sign = end.signum();
+    let f = |t: f64| sign * off(seg.eval(t));
+    kurbo::common::solve_itp(f, 0.0, 1.0, 1e-12, 1, 0.2, sign * start, sign * end)
+}
+
+/// Where a segment of a convex band and a straight edge of the fill meet,
+/// as parameters on each: `Some(None)` where they do not, and `None` where
+/// the ends of the segment do not tell, as for an arc over the edge and
+/// back.
+fn meets_line(seg: &PathSeg, edge: &Line) -> Option<Option<(f64, f64)>> {
+    let len = edge.length();
+    if len <= 0.0 {
+        return None;
+    }
+    let along = (edge.p1 - edge.p0) / len;
+    let off = |p: Point| along.cross(p - edge.p0);
+    let noise = SIDELESS * (1.0 + len + edge.p0.to_vec2().hypot());
+    let (start, end) = (off(seg.start()), off(seg.end()));
+    let on = [start.abs() <= noise, end.abs() <= noise];
+    let t = if on[0] || on[1] {
+        // Between an end on the edge and the other it keeps to one side.
+        let other = if on[0] { end } else { start };
+        let strays = |p: Point| off(p) * other.signum() < -noise;
+        if (on[0] && on[1]) || legs(seg).into_iter().any(strays) {
+            return None;
+        }
+        if on[0] { 0.0 } else { 1.0 }
+    } else if (start < 0.0) != (end < 0.0) {
+        goes_over(seg, off, start, end)
+    } else if legs(seg).into_iter().all(|p| off(p) * start > 0.0) {
+        return Some(None);
+    } else {
+        return None;
+    };
+    let u = along.dot(seg.eval(t) - edge.p0) / len;
+    // Close to an end of the edge, how close decides, which the search has
+    // its own measure for.
+    let near_end = noise.max(split::T_EPS * len) / len;
+    if u.abs() <= near_end || (u - 1.0).abs() <= near_end {
+        return None;
+    }
+    Some((0.0..=1.0).contains(&u).then_some((t, u)))
+}
+
+/// Whether some line has `seg` on one side and the whole band `lsegs` on
+/// the other, at least `gap` apart. The lines tried are those along `seg`
+/// and along the straight edges of the band.
+fn goes_by(seg: &PathSeg, lsegs: &[PathSeg], gap: f64) -> bool {
+    let apart = |chord: Vec2| {
+        let span = |segs: &[PathSeg]| {
+            segs.iter()
+                .flat_map(|s| {
+                    let [a, b, c] = legs(s);
+                    [s.start(), a, b, c]
+                })
+                .map(|p| chord.cross(p.to_vec2()))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                    (lo.min(x), hi.max(x))
+                })
+        };
+        let (a, b) = (span(core::slice::from_ref(seg)), span(lsegs));
+        (b.0 - a.1).max(a.0 - b.1) > gap * chord.hypot()
+    };
+    apart(seg.end() - seg.start())
+        || lsegs.iter().any(|s| match s {
+            PathSeg::Line(line) => apart(line.p1 - line.p0),
+            _ => false,
+        })
+}
+
+/// Whether `piece` lies along `s`, the same way round, to within `eps`.
+fn runs_along(piece: &PathSeg, s: &PathSeg, eps: f64) -> bool {
+    const H: f64 = 0.05;
+    let near = s.nearest(piece.eval(0.5), 1e-9);
+    // On it, and not merely near one of its ends, as a short piece running
+    // on from it is.
+    let reach = eps.min(0.25 * (piece.end() - piece.start()).hypot());
+    let (t0, t1) = ((near.t - H).max(0.0), (near.t + H).min(1.0));
+    let tan = piece.eval(0.5 + H) - piece.eval(0.5 - H);
+    near.distance_sq <= reach * reach && tan.dot(s.eval(t1) - s.eval(t0)) > 0.0
+}
+
+/// The point `d` to the right of the middle of `piece`, or to its left if
+/// `d` is negative. For a piece with no direction, its middle.
+fn off_middle(piece: &PathSeg, d: f64) -> Point {
+    const H: f64 = 0.05;
+    let tan = piece.eval(0.5 + H) - piece.eval(0.5 - H);
+    let len = tan.hypot();
+    let mid = piece.eval(0.5);
+    if len <= 0.0 {
+        return mid;
+    }
+    mid + tan.turn_90() * (d / len)
 }
 
 /// Append `lsegs` to `out`, each cut at the vertices of the candidate fill
@@ -731,12 +1464,8 @@ fn split_at_vertices(
         for &si in cand {
             let seg = &src.segs[si];
             for v in [seg.start(), seg.end()] {
-                if !reach.contains(v) {
-                    continue;
-                }
-                let near = ls.nearest(v, 1e-9);
-                if near.distance_sq <= eps * eps {
-                    cuts.push(near.t);
+                if reach.contains(v) {
+                    cuts.extend(meets_at(ls, v, eps));
                 }
             }
         }
@@ -749,6 +1478,32 @@ fn split_at_vertices(
         }
     }
     cut_any
+}
+
+/// Where on `seg` the point `p` lies, to within `gap`, if it does. Most points
+/// asked about are nowhere near, which the control points tell.
+fn meets_at(seg: &PathSeg, p: Point, gap: f64) -> Option<f64> {
+    if !control_box(seg).inflate(gap, gap).contains(p) || is_off_curve(seg, p, gap) {
+        return None;
+    }
+    let near = seg.nearest(p, 1e-9);
+    (near.distance_sq <= gap * gap).then_some(near.t)
+}
+
+/// Whether `p` is more than `gap` beyond the control points of `seg`, to
+/// either side of its chord, and so off the segment itself. On a line, whose
+/// nearest point costs no more, it is not looked into.
+fn is_off_curve(seg: &PathSeg, p: Point, gap: f64) -> bool {
+    if let PathSeg::Line(_) = seg {
+        return false;
+    }
+    let chord = seg.end() - seg.start();
+    let off = |p: Point| chord.cross(p - seg.start());
+    let (lo, hi) = legs(seg)
+        .into_iter()
+        .map(off)
+        .fold((0.0_f64, 0.0_f64), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    (off(p) - hi).max(lo - off(p)) > gap * chord.hypot()
 }
 
 /// Whether band segment `s` strays by more than `accuracy` to the side of
@@ -810,7 +1565,7 @@ fn reverse(seg: PathSeg) -> PathSeg {
 /// and 2 on the other, so it bounds nothing. If kept, it closes into a
 /// sliver of opposite winding that leaves an unpainted line across a loop
 /// the band should fill.
-fn band_boundary(band: &[PathEl], piece: PathSeg, probe: f64) -> Option<PathSeg> {
+fn band_boundary(band: &BandWinding, piece: PathSeg, probe: f64) -> Option<PathSeg> {
     const H: f64 = 0.05;
     let tan = piece.eval(0.5 + H) - piece.eval(0.5 - H);
     let len = tan.hypot();
@@ -820,7 +1575,7 @@ fn band_boundary(band: &[PathEl], piece: PathSeg, probe: f64) -> Option<PathSeg>
     // Winding steps up by one from the left of an edge to its right, so the
     // winding on the left tells both sides.
     let right = tan.turn_90() * (probe / len);
-    match crate::orient::winding(band, piece.eval(0.5) - right) {
+    match band.at(piece.eval(0.5) - right) {
         0 => Some(piece),
         -1 => Some(reverse(piece)),
         _ => None,
@@ -844,11 +1599,15 @@ fn band_boundary(band: &[PathEl], piece: PathSeg, probe: f64) -> Option<PathSeg>
 /// a time. Loops under the reach squared were dropped as slivers as well,
 /// 16 units²: a whole dash of a thin stroke.
 ///
-/// `used` and `loop_path` are working storage.
+/// Many pieces are listed by where they start, from left to right, so that
+/// each step looks at those in reach and not at all of them.
+///
+/// `used`, `order` and `loop_path` are working storage.
 fn stitch(
     pieces: &[PathSeg],
     accuracy: f64,
     used: &mut Vec<bool>,
+    order: &mut Vec<(f64, u32)>,
     loop_path: &mut BezPath,
     out: &mut BezPath,
 ) {
@@ -856,7 +1615,15 @@ fn stitch(
     let n = pieces.len();
     used.clear();
     used.resize(n, false);
-    while let Some(start) = (0..n).find(|&i| !used[i]) {
+    const MANY: usize = 12;
+    order.clear();
+    if n > MANY {
+        order.extend((0u32..).zip(pieces).map(|(k, s)| (s.start().x, k)));
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut from = 0;
+    while let Some(start) = (from..n).find(|&i| !used[i]) {
+        from = start + 1;
         loop_path.truncate(0);
         let first = pieces[start].start();
         loop_path.start_at(first);
@@ -866,15 +1633,27 @@ fn stitch(
             append_seg(loop_path, pieces[cur]);
             let end = pieces[cur].end();
             let home = (end - first).hypot2();
+            // The nearest, and of equals the first.
             let mut next: Option<(usize, f64)> = None;
-            for (k, piece) in pieces.iter().enumerate() {
+            let mut look_at = |k: usize| {
                 if used[k] {
-                    continue;
+                    return;
                 }
-                let d2 = (piece.start() - end).hypot2();
-                if d2 <= reach * reach && next.is_none_or(|(_, best)| d2 < best) {
+                let d2 = (pieces[k].start() - end).hypot2();
+                if d2 <= reach * reach
+                    && next.is_none_or(|(b, best)| d2 < best || (d2 == best && k < b))
+                {
                     next = Some((k, d2));
                 }
+            };
+            if n > MANY {
+                let first = order.partition_point(|&(x, _)| x < end.x - reach);
+                order[first..]
+                    .iter()
+                    .take_while(|&&(x, _)| x <= end.x + reach)
+                    .for_each(|&(_, k)| look_at(k as usize));
+            } else {
+                (0..n).for_each(look_at);
             }
             match next {
                 Some((k, d2)) if d2 < home => cur = k,
@@ -953,6 +1732,160 @@ mod tests {
         assert!(
             fast > total / 10 && fast < total * 9 / 10,
             "{fast} of {total}"
+        );
+    }
+
+    /// The band to both sides of a dash from `a` to `b`, clockwise: a box,
+    /// or with `round` a pill.
+    fn dash_band(a: Point, b: Point, half: f64, round: bool) -> BezPath {
+        let fwd = (b - a).normalize() * half;
+        let side = fwd.turn_90();
+        let mut p = BezPath::new();
+        p.move_to(a - side);
+        p.line_to(b - side);
+        if round {
+            let k = 0.551_915;
+            p.curve_to(b - side + k * fwd, b + fwd - k * side, b + fwd);
+            p.curve_to(b + fwd + k * side, b + side + k * fwd, b + side);
+            p.line_to(a + side);
+            p.curve_to(a + side - k * fwd, a - fwd + k * side, a - fwd);
+            p.curve_to(a - fwd - k * side, a - side - k * fwd, a - side);
+        } else {
+            p.line_to(b + side);
+            p.line_to(a + side);
+        }
+        p.close_path();
+        p
+    }
+
+    #[test]
+    fn convex_is_turning_right_once_round() {
+        let convex = |svg: &str| {
+            let segs: Vec<PathSeg> = BezPath::from_svg(svg).unwrap().segments().collect();
+            is_convex(&segs)
+        };
+        let (a, b) = (Point::new(3.0, 5.0), Point::new(40.0, 31.0));
+        for round in [false, true] {
+            let band = dash_band(a, b, 8.0, round);
+            assert!(is_convex(&band.segments().collect::<Vec<_>>()));
+            let back = band.reverse_subpaths();
+            assert!(!is_convex(&back.segments().collect::<Vec<_>>()));
+        }
+        // A corner in the middle of a side, and one drawn twice.
+        assert!(convex("M0,0 H5 H10 V10 H0 Z"));
+        assert!(convex("M0,0 H10 V10 V10 H0 Z"));
+        // An L, a bowtie, a pentagram, which only turns right but goes round
+        // twice, a side bent in, and there and back.
+        assert!(!convex("M0,0 H10 V10 H5 V5 H0 Z"));
+        assert!(!convex("M0,0 L10,10 V0 L0,10 Z"));
+        assert!(!convex("M5,0 L8,10 L0,4 H10 L2,10 Z"));
+        assert!(!convex("M0,0 Q5,3 10,0 V10 H0 Z"));
+        assert!(!convex("M0,0 H10 Z"));
+    }
+
+    /// Where the ends of a cap's arc tell where it meets an edge, the search
+    /// finds the same.
+    #[test]
+    fn an_arc_meets_an_edge_where_the_search_says() {
+        let edge = Line::new((10.0, 20.0), (90.0, 65.0));
+        let (mut told, mut met) = (0, 0);
+        for k in 0..4000 {
+            let r = |n: u32| (f64::from(k) * (0.618_034 + f64::from(n) * 0.324_718)).fract();
+            // Every other dash lies on the edge's line, as dashes do.
+            let (a, b) = if k % 2 == 0 {
+                (edge.eval(r(1) * 1.2 - 0.1), edge.eval(r(2) * 1.2 - 0.1))
+            } else {
+                (
+                    Point::new(r(1) * 100.0, r(2) * 85.0),
+                    Point::new(r(3) * 100.0, r(4) * 85.0),
+                )
+            };
+            for seg in dash_band(a, b, 6.0, k % 4 < 2).segments() {
+                let Some(hit) = meets_line(&seg, &edge) else {
+                    continue;
+                };
+                let pair = PathSeg::Line(edge);
+                let mut hits = split::segment_pair_params(&seg, &pair, false, false, 1e-3);
+                hits.dedup_by(|x, y| (x.0 - y.0).abs() < 1e-6);
+                told += 1;
+                met += usize::from(hit.is_some());
+                assert_eq!(
+                    hits.len(),
+                    usize::from(hit.is_some()),
+                    "{seg:?} {hit:?} {hits:?}"
+                );
+                for (x, y) in hits.iter().zip(&hit) {
+                    let gap = (x.0 - y.0).abs().max((x.1 - y.1).abs());
+                    assert!(gap < 1e-6, "{seg:?} {hit:?} {hits:?}");
+                }
+            }
+        }
+        assert!(told > 2000 && met > 1000, "{met} of {told}");
+    }
+
+    /// A band cut by one straight edge paints what lies in it and in the
+    /// fill, or out of it, like any other. Half the dashes here lie on an
+    /// edge of the fill, and half anywhere.
+    #[test]
+    fn a_band_cut_by_a_line_is_what_lies_to_one_side() {
+        let fill = BezPath::from_svg("M10,10 H150 V60 L90,75 L150,90 V140 H10 Z").unwrap();
+        let edges: Vec<PathSeg> = fill.segments().collect();
+        let src = ClipSource::new(core::slice::from_ref(&fill), 0.01);
+        let (mut work, mut spare) = (ClipWork::default(), Vec::new());
+        let (mut by_line, mut total) = (0, 0);
+        for k in 0..600_u32 {
+            let r = |n: u32| (f64::from(k) * (0.618_034 + f64::from(n) * 0.324_718)).fract();
+            let (a, b) = if k % 2 == 0 {
+                let edge = edges[k as usize / 2 % edges.len()];
+                let t = r(1) * 0.8;
+                (edge.eval(t), edge.eval(t + 0.05 + 0.15 * r(2)))
+            } else {
+                let a = Point::new(r(1) * 160.0, r(2) * 150.0);
+                (a, a + 15.0 * Vec2::new(r(3) - 0.5, r(4) - 0.5))
+            };
+            let band = dash_band(a, b, 3.0 + 6.0 * r(5), k % 4 < 2);
+            for keep_inside in [true, false] {
+                let mut out = BezPath::new();
+                clip_loop(
+                    band.elements(),
+                    Look::Close,
+                    &src,
+                    keep_inside,
+                    0.04,
+                    &mut work,
+                    &mut out,
+                );
+                assert!(out.is_finite());
+                let segs: Vec<PathSeg> = band.segments().collect();
+                let all: Vec<usize> = (0..src.segs.len()).collect();
+                total += 1;
+                by_line += usize::from(cut_by_line(
+                    &band,
+                    &segs,
+                    band.control_box(),
+                    &src,
+                    &all,
+                    keep_inside,
+                    0.04,
+                    &mut spare,
+                    &mut BezPath::new(),
+                ));
+                let bbox = band.bounding_box();
+                for i in 0..400 {
+                    let at = Vec2::new(f64::from(i % 20) + 0.47, f64::from(i / 20) + 0.53) / 20.0;
+                    let p = bbox.origin() + Vec2::new(at.x * bbox.width(), at.y * bbox.height());
+                    let near = |s: &PathSeg| s.nearest(p, 1e-9).distance_sq < 0.05 * 0.05;
+                    if edges.iter().chain(&segs).any(near) {
+                        continue;
+                    }
+                    let want = band.winding(p) != 0 && (fill.winding(p) != 0) == keep_inside;
+                    assert_eq!(out.winding(p) != 0, want, "{k} {keep_inside} at {p:?}");
+                }
+            }
+        }
+        assert!(
+            by_line > total / 2 && by_line < total,
+            "{by_line} of {total}"
         );
     }
 

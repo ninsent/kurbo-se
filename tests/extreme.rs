@@ -962,6 +962,40 @@ fn one_dash_all_the_way_round_is_the_solid_stroke() {
     }
 }
 
+/// A dash made to the length of the path goes all the way round it, and
+/// draws what the solid stroke draws, element for element. The length is a
+/// sum, so the dash is a rounding error long or short of the path as often
+/// as not, and that decides nothing.
+#[test]
+fn a_dash_as_long_as_the_path_is_the_solid_stroke() {
+    let polygon = BezPath::from_svg("M20.3,31.7 L141.1,18.9 L171.7,96.3 L83.9,151.1 Z").unwrap();
+    let circle = Circle::new((100.0, 100.0), 40.0).to_path(1e-3);
+    for path in [&polygon, &circle] {
+        let len = path.perimeter(1e-10);
+        for alignment in [
+            StrokeAlignment::Center,
+            StrokeAlignment::Inside,
+            StrokeAlignment::Outside,
+        ] {
+            let solid = StrokeStyle::new(90.0).with_alignment(alignment);
+            let want = stroke_aligned(path, &solid, 0.05);
+            for dash in [len * (1.0 - 1e-13), len, len * (1.0 + 1e-13)] {
+                let dashed = solid
+                    .clone()
+                    .with_dash(kurbo_se::DashStyle::new(dash, 25.0));
+                assert_eq!(
+                    stroke_aligned(path, &dashed, 0.05),
+                    want,
+                    "{alignment:?}, dash {dash}"
+                );
+            }
+            // A dash that really is shorter is a dash.
+            let short = solid.with_dash(kurbo_se::DashStyle::new(0.9 * len, 25.0));
+            assert_ne!(stroke_aligned(path, &short, 0.05), want);
+        }
+    }
+}
+
 /// A dash over an exact cusp has the cap round the tip on the side the
 /// solid stroke has it, and not on the other.
 ///

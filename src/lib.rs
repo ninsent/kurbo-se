@@ -63,6 +63,11 @@
 //!   Winding direction of the input does not change what `Inside` means.
 //!   Self-intersecting contours are split at their crossings, and each
 //!   lobe resolves against the fill on its own.
+//! - Edges inside the fill, with fill on both sides: a contour nested in
+//!   another of the same direction, or the part of one that lies inside
+//!   another. They are part of the path. A centered stroke draws them, an
+//!   inside stroke goes the whole width to either side of them, and an
+//!   outside stroke does not reach them.
 //! - Open subpaths: inside/outside is geometrically undefined there, so
 //!   kurbo-se maps `Inside` to the right of travel and `Outside` to the
 //!   left. Set [`StrokeStyle::side`] to pick a side explicitly. Open
@@ -111,9 +116,11 @@ mod dash;
 mod dasher;
 mod expand;
 mod fit;
+mod fold;
 mod math;
 mod normalize;
 mod orient;
+mod outline;
 mod region;
 mod split;
 mod style;

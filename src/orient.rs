@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 use kurbo::{
     Affine, BezPath, ParamCurve, ParamCurveDeriv, ParamCurveExtrema, ParamCurveNearest, PathEl,
-    PathSeg, Point, Shape, Vec2,
+    PathSeg, Point, Rect, Shape, Vec2,
 };
 
 use crate::buckets::{Bands, Buckets};
@@ -38,6 +38,9 @@ pub(crate) struct Resolved {
     /// The side facing the filled region (closed, one-sided cases only) —
     /// orients the region construction and the dash fill mask.
     pub fill_side: Option<StrokeSide>,
+    /// Whether the fill lies on both sides where that was found out; see
+    /// [`fill_beside`].
+    pub within: bool,
 }
 
 /// Resolve the geometric side for one subpath.
@@ -57,14 +60,15 @@ pub(crate) fn resolve(
                 alignment,
                 StrokeAlignment::Inside | StrokeAlignment::Outside
             ));
-    let fill = if closed && wants_one_sided {
-        Some(if lone {
-            own_disk(subpath)
+    let (fill, within) = if closed && wants_one_sided {
+        let (side, within) = if lone {
+            (own_disk(subpath), false)
         } else {
-            fill_side(subpath, whole, probe_scale)
-        })
+            fill_beside(subpath, whole, probe_scale)
+        };
+        (Some(side), within)
     } else {
-        None
+        (None, false)
     };
     let side = if let Some(side) = side_override {
         side
@@ -86,6 +90,7 @@ pub(crate) fn resolve(
     Resolved {
         side,
         fill_side: fill,
+        within,
     }
 }
 
@@ -131,8 +136,18 @@ pub(crate) fn own_disk(subpath: &[PathEl]) -> StrokeSide {
     }
 }
 
-/// Which side of a closed subpath faces the filled region of `whole`.
-pub(crate) fn fill_side(subpath: &[PathEl], whole: &Fill<'_>, probe_scale: f64) -> StrokeSide {
+/// Which side of a closed subpath faces the filled region of `whole`, and
+/// whether the other side does too.
+///
+/// One probe answers both. Stepping across the subpath changes the winding
+/// by one, so the winding inside its own disk gives the one outside. Where
+/// another contour runs along the same edge the step is not one, but such
+/// contours are found out by where they meet: see [`crate::outline`].
+pub(crate) fn fill_beside(
+    subpath: &[PathEl],
+    whole: &Fill<'_>,
+    probe_scale: f64,
+) -> (StrokeSide, bool) {
     // Own-disk side from the subpath's signed area. The closing chord
     // counts: the slice ends with ClosePath, so `segments` emits it.
     let own_disk_right = subpath.area() >= 0.0;
@@ -149,18 +164,25 @@ pub(crate) fn fill_side(subpath: &[PathEl], whole: &Fill<'_>, probe_scale: f64) 
                 .map(|p| (p, Ray::Up))
                 .or_else(|| probe_beside(subpath, delta, own_disk_right));
             if let Some((p_in, ray)) = probe {
-                let filled = whole.winding(ray, p_in) != 0;
-                return if filled {
+                let inside = whole.winding(ray, p_in);
+                // The ray upwards counts in swapped axes, with the sign
+                // turned over.
+                let own = match ray {
+                    Ray::Left => 1,
+                    Ray::Up => -1,
+                } * if own_disk_right { 1 } else { -1 };
+                let side = if inside != 0 {
                     own_disk
                 } else {
                     own_disk.opposite()
                 };
+                return (side, inside != 0 && inside != own);
             }
         }
     }
     // Degenerate geometry — a zero-size path, or features smaller than the
     // probe delta — falls back to the own-disk rule. Deterministic.
-    own_disk
+    (own_disk, false)
 }
 
 /// Which way a probe's winding is counted.
@@ -236,7 +258,19 @@ impl<'a> Fill<'a> {
         }
     }
 
+    /// The winding number of the whole path at `p`, a point just beside an
+    /// edge that runs along `tangent`: counted along the ray that crosses
+    /// that edge and does not graze it.
+    pub(crate) fn winding_beside(&self, p: Point, tangent: Vec2) -> i32 {
+        if tangent.y.abs() < tangent.x.abs() {
+            -self.winding(Ray::Up, p)
+        } else {
+            self.winding(Ray::Left, p)
+        }
+    }
+
     /// The winding number of the whole path at `p`, counted along `ray`.
+    /// The ray upwards gives it with the sign turned over.
     fn winding(&self, ray: Ray, p: Point) -> i32 {
         match ray {
             Ray::Left => self
@@ -459,10 +493,96 @@ fn segment_winding(seg: &PathSeg, p: Point) -> i32 {
     let mut piece_start = (0.0, seg.start());
     for t in seg.extrema().into_iter().chain([1.0]) {
         let piece_end = (t, if t == 1.0 { seg.end() } else { seg.eval(t) });
-        winding += piece_winding(seg, piece_start, piece_end, p);
+        winding += piece_winding::<false>(seg, piece_start, piece_end, p);
         piece_start = piece_end;
     }
     winding
+}
+
+/// The ends of a segment's monotonic pieces: for each, its parameter and the
+/// point there.
+#[derive(Debug)]
+struct Monotonic {
+    ends: [(f64, Point); 5],
+    n: usize,
+}
+
+impl Monotonic {
+    fn of(seg: &PathSeg) -> Monotonic {
+        let mut ends = [(1.0, seg.end()); 5];
+        let extrema = seg.extrema();
+        for (end, t) in ends.iter_mut().zip(&extrema) {
+            *end = (*t, if *t == 1.0 { seg.end() } else { seg.eval(*t) });
+        }
+        Monotonic {
+            ends,
+            n: extrema.len() + 1,
+        }
+    }
+}
+
+/// The winding of a band's outline, for a caller with many points to ask
+/// about: what [`winding`] answers, with what it works out for a segment kept
+/// from one point to the next.
+#[derive(Default, Debug)]
+pub(crate) struct BandWinding {
+    segs: Vec<(PathSeg, Rect)>,
+    pieces: Vec<core::cell::OnceCell<Monotonic>>,
+    /// The segments by the heights they span, where there are many.
+    spans: Vec<(f64, f64)>,
+    bands: Bands,
+    buckets: Buckets,
+}
+
+impl BandWinding {
+    /// From this many segments on they are listed by height.
+    const MANY: usize = 32;
+
+    /// Be about the outline with the segments `segs`. Keeps the storage.
+    pub(crate) fn rebuild(&mut self, segs: &[PathSeg]) {
+        self.segs.clear();
+        self.segs
+            .extend(segs.iter().map(|s| (*s, crate::clip::control_box(s))));
+        self.pieces.clear();
+        self.pieces.resize_with(segs.len(), Default::default);
+        if segs.len() >= Self::MANY {
+            self.spans.clear();
+            self.spans
+                .extend(self.segs.iter().map(|(_, b)| (b.y0, b.y1)));
+            self.bands = Bands::fine(&self.spans);
+            self.buckets.rebuild(&self.bands, &self.spans);
+        }
+    }
+
+    pub(crate) fn at(&self, p: Point) -> i32 {
+        // As `segment_winding` goes about it.
+        let of = |i: usize| {
+            let (seg, bounds) = &self.segs[i];
+            if p.y < bounds.y0 || p.y > bounds.y1 || p.x < bounds.x0 {
+                return 0;
+            }
+            if p.x >= bounds.x1 {
+                return i32::from(seg.end().y <= p.y) - i32::from(seg.start().y <= p.y);
+            }
+            let Monotonic { ends, n } = self.pieces[i].get_or_init(|| Monotonic::of(seg));
+            let mut winding = 0;
+            let mut start = (0.0, seg.start());
+            for &end in &ends[..*n] {
+                winding += piece_winding::<true>(seg, start, end, p);
+                start = end;
+            }
+            winding
+        };
+        if self.segs.len() < Self::MANY {
+            return (0..self.segs.len()).map(of).sum();
+        }
+        // Every segment whose span holds the height is in its band.
+        self.buckets
+            .get(self.bands.of(p.y))
+            .iter()
+            .map(|&i| of(i as usize))
+            .sum()
+    }
 }
 
 /// How one monotonic piece of `seg` crosses the leftward ray from `p`:
@@ -470,7 +590,10 @@ fn segment_winding(seg: &PathSeg, p: Point) -> i32 {
 /// parameter `t0` at `start` to `t1` at `end`. As in kurbo, a piece
 /// includes its end with the smaller `y` but not the other, so a vertex
 /// shared by two pieces counts once.
-fn piece_winding(
+///
+/// `NEAR` is for points right beside the piece, as a mask asks about, where
+/// halving takes twenty steps to tell the side. Elsewhere it takes a few.
+fn piece_winding<const NEAR: bool>(
     seg: &PathSeg,
     (t0, start): (f64, Point),
     (t1, end): (f64, Point),
@@ -507,6 +630,16 @@ fn piece_winding(
             0
         };
     }
+    // Newton's method finds where the piece crosses the ray in a few steps.
+    // Unless `p` is as good as on it, its `x` there is the answer.
+    if NEAR {
+        if let Some(at) = crossing_x(seg, (t0, start), (t1, end), p.y) {
+            let doubt = 1e-9 * (end - start).hypot();
+            if (p.x - at).abs() > doubt {
+                return if p.x > at { sign } else { 0 };
+            }
+        }
+    }
     // The crossing stays between `lo` and `hi`. The piece is monotonic in x,
     // so the answer is known once both their x values lie on one side of `p`.
     let below_at_start = start.y <= p.y;
@@ -529,6 +662,31 @@ fn piece_winding(
             hi = mid;
         }
     }
+}
+
+/// The `x` at which a monotonic piece of `seg` passes the height `y`, which
+/// lies between its ends' heights. `None` where Newton's method does not
+/// settle on it at once, as where the piece runs level.
+fn crossing_x(
+    seg: &PathSeg,
+    (t0, start): (f64, Point),
+    (t1, end): (f64, Point),
+    y: f64,
+) -> Option<f64> {
+    let rise = end.y - start.y;
+    let mut t = t0 + (y - start.y) / rise * (t1 - t0);
+    for _ in 0..6 {
+        let at = seg.eval(t);
+        let off = at.y - y;
+        if off.abs() <= 1e-12 * rise.abs() {
+            return Some(at.x);
+        }
+        t -= off / crate::split::deriv(seg, t).y;
+        if !(t0..=t1).contains(&t) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Split a width across the two band sides according to the resolved side.
@@ -879,7 +1037,47 @@ mod tests {
             let lobe = lobe.els.elements();
             assert!(lobe.area() < 0.0, "disk on the left");
             assert_eq!(winding(lobe, Point::new(100.0, 52.5 + 2e-4)), -1);
-            assert_eq!(fill_side(lobe, &Fill::new(&whole), scale), StrokeSide::Left);
+            assert_eq!(
+                fill_beside(lobe, &Fill::new(&whole), scale).0,
+                StrokeSide::Left
+            );
+        }
+    }
+
+    /// [`BandWinding`] answers what [`winding`] does, with few segments and
+    /// with many, far from the outline and a hair beside it.
+    #[test]
+    fn a_band_keeps_the_winding_of_its_outline() {
+        let eight = "M0,0 C120,120 120,-120 0,0 C-120,120 -120,-120 0,0 Z M-30,-30 h60 v60 h-60 Z";
+        let few = BezPath::from_svg(eight).unwrap();
+        let mut many = kurbo::Circle::new((0.0, 0.0), 80.0).to_path(1e-9);
+        for k in 0..12 {
+            let at = (
+                f64::from(k % 4) * 30.0 - 45.0,
+                f64::from(k / 4) * 30.0 - 30.0,
+            );
+            many.extend(kurbo::Circle::new(at, 21.0).to_path(1e-3).iter());
+        }
+        let mut band = BandWinding::default();
+        for path in [&many, &few, &many] {
+            let segs: Vec<PathSeg> = path.segments().collect();
+            assert_eq!(segs.len() >= BandWinding::MANY, path == &many);
+            band.rebuild(&segs);
+            let ask = |p: Point| assert_eq!(band.at(p), winding(path.elements(), p), "{p:?}");
+            for i in 0..40 * 40 {
+                let at = |k: i32| f64::from(k) * 4.97 - 97.3;
+                ask(Point::new(at(i % 40), at(i / 40)));
+            }
+            for seg in &segs {
+                for k in 0..=16 {
+                    let t = f64::from(k) / 16.0;
+                    let n = crate::split::deriv(seg, t).turn_90().normalize();
+                    for d in [1e-4, 1e-6] {
+                        ask(seg.eval(t) + n * d);
+                        ask(seg.eval(t) - n * d);
+                    }
+                }
+            }
         }
     }
 }

@@ -1,5 +1,11 @@
 # `dash()`: don't panic on empty patterns / hang on non-positive sums
 
+> **Obsolete, do not file.** kurbo 0.13.2 fixed this. Empty, all-zero and
+> non-finite patterns now pass the path through undashed, and negative
+> entries count as zero, so `[1.0, -4.0]` no longer hangs. (This draft
+> proposed rendering such a pattern solid instead.) The text below
+> describes v0.13.1 and is kept for the record.
+
 ## Summary
 
 The public `dash()` iterator has two sharp edges at v0.13.1

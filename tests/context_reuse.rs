@@ -52,6 +52,10 @@ fn shapes() -> Vec<(&'static str, BezPath)> {
     figure_eight.curve_to((120.0, 120.0), (120.0, -120.0), (0.0, 0.0));
     figure_eight.curve_to((-120.0, 120.0), (-120.0, -120.0), (0.0, 0.0));
     figure_eight.close_path();
+    let mut nested = Rect::new(0.0, 0.0, 104.0, 80.0).to_path(0.1);
+    nested.extend(Circle::new((52.0, 40.0), 17.0).to_path(0.1).iter());
+    let mut crossing = Rect::new(0.0, 0.0, 80.0, 60.0).to_path(0.1);
+    crossing.extend(Rect::new(50.0, 30.0, 130.0, 100.0).to_path(0.1).iter());
     let mut not_finite = BezPath::new();
     not_finite.move_to((0.0, 0.0));
     not_finite.line_to((f64::NAN, 10.0));
@@ -63,6 +67,8 @@ fn shapes() -> Vec<(&'static str, BezPath)> {
         ("plate", plate),
         ("wavy", wavy),
         ("figure-eight", figure_eight),
+        ("nested", nested),
+        ("crossing", crossing),
         ("tiny", star(Point::new(1.0, 1.0), 6, 0.02, 0.008)),
         ("not-finite", not_finite),
         ("empty", BezPath::new()),

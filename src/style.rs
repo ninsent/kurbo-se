@@ -122,12 +122,7 @@ pub struct DashStyle {
     /// stroke. Square dots turn with the path through a corner too.
     ///
     /// A dash that goes all the way round a closed contour, being at least
-    /// as long as the contour, is the contour's whole stroke: at ordinary
-    /// widths, the solid stroke. Known limitation: it is expanded as a ring
-    /// on its own and not masked by the fill, so at widths beyond the local
-    /// thickness it can cross the fill boundary where a genuinely dashed
-    /// or solid stroke would not. Such a pattern means "not dashed"; drop
-    /// `dash` instead to get the solid construction.
+    /// as long as the contour, is the contour's solid stroke, at any width.
     pub cap: Cap,
 }
 
@@ -306,8 +301,8 @@ const MITER_LIMIT_CLAMP: f64 = 1e9;
 /// Convert a corner angle in degrees to the equivalent miter limit.
 ///
 /// The relation is exact: `limit = 1 / sin(angle / 2)`. Corners whose
-/// interior angle is at or below `angle_deg` render as bevel. Sharper
-/// corners keep the miter spike.
+/// interior angle is at or below `angle_deg` render as bevel. Wider
+/// corners keep the miter.
 ///
 /// The input is clamped to `[0, 180]`. An angle of 0 would give an
 /// infinite limit and is capped at `1e9`, where every representable corner

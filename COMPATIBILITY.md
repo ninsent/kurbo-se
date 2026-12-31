@@ -23,12 +23,13 @@ pins one kurbo minor per kurbo-se minor and re-exports it
   requirement. CI pins jobs to both the minimum supported patch and the
   newest one.
 - A patch release of kurbo can still change what this crate draws, since
-  curve offsets and dash cutting are kurbo's. kurbo 0.13.2 replaced its
-  `offset_cubic` and changed where `dash` breaks: under it kurbo-se 0.3.0
-  fills the loop of a curve stroked inside at a coarse tolerance, and its
-  outlines on curves move within the tolerance. kurbo-se 0.3.1 is built
-  for 0.13.2 and requires it, so that one kurbo-se version draws one
-  outline. With 0.3.0, keep kurbo at 0.13.1 (`cargo update -p kurbo
-  --precise 0.13.1`) or move to 0.3.1.
+  curve offsets are kurbo's. So was dash cutting before 0.3.0, which
+  brought the crate's own dasher. kurbo 0.13.2 replaced its
+  `offset_cubic`: under it kurbo-se 0.3.0 fills the loop of a curve
+  stroked inside at a coarse tolerance, and its outlines on curves move
+  within the tolerance. kurbo-se 0.3.1 is built for 0.13.2 and requires
+  it, so that one kurbo-se version draws one outline. With 0.3.0, keep
+  kurbo at 0.13.1 (`cargo update -p kurbo --precise 0.13.1`) or move to
+  0.3.1.
 - Older kurbo-se lines receive fixes only for soundness and correctness
   bugs.

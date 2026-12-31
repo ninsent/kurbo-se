@@ -70,11 +70,12 @@ use kurbo::{
     Point, Shape as _, Vec2,
 };
 
-use crate::clip::{ClipSource, ClipWork};
+use crate::clip::{ClipSource, ClipWork, Look};
 use crate::dasher::{Meter, Span};
 use crate::expand::Draw;
 use crate::expand::{Band, BandParams, Pivot, Rounding, Sweep, Whole};
 use crate::fit::{From, Kept, NO_SEGMENT};
+use crate::fold::Folds;
 use crate::math;
 use crate::style::DashStyle;
 
@@ -86,6 +87,7 @@ pub(crate) struct DashClip<'a> {
     /// outside (keep the part outside it).
     pub keep_inside: bool,
     pub accuracy: f64,
+    pub look: Look,
 }
 
 /// Working storage for dashing. `AlignedStrokeCtx` keeps it, so every dash
@@ -104,12 +106,29 @@ pub(crate) struct DashWork {
     plan: Plan,
     band: BezPath,
     clip: ClipWork,
+    /// Where the edge of the band in hand runs backwards.
+    pub(crate) folds: Folds,
     /// The subpath's segments, what is kept for its curves from one stroke
     /// to the next (see [`crate::fit`]), and where each piece of the dash
     /// in hand lies on its segment.
     segs: Vec<PathSeg>,
     kept: Kept,
     from: Vec<From>,
+}
+
+impl DashWork {
+    /// Mask the band of a contour with one dash all the way round, as
+    /// [`crate::clip::clip_ring`] does, with the storage the dashes use.
+    pub(crate) fn mask_ring(
+        &mut self,
+        ring: &BezPath,
+        source: &ClipSource,
+        keep_inside: bool,
+        accuracy: f64,
+        out: &mut BezPath,
+    ) {
+        crate::clip::clip_ring(ring, source, keep_inside, accuracy, &mut self.clip, out);
+    }
 }
 
 /// Where a piece sits in its subpath's dash pattern.
@@ -231,6 +250,18 @@ pub(crate) fn within_ceiling(dash: &SanitizedDash<'_>, els: &[PathEl]) -> bool {
     len <= most
 }
 
+/// Whether one dash goes all the way round the closed `subpath`, so that
+/// its stroke is the solid one.
+///
+/// Expanded as a dash it would be a ring of its own, two loops one inside
+/// the other. Past the local thickness the inner one turns inside out, and
+/// the ring leaves the fill on the far side. The solid construction has
+/// neither fault, so the caller gives such a contour to that.
+pub(crate) fn goes_round(dash: &SanitizedDash<'_>, subpath: &[PathEl]) -> bool {
+    let noise = crate::normalize::RESOLUTION * crate::normalize::extent(subpath);
+    crate::dasher::goes_round(non_degenerate(subpath), dash.offset, dash.pattern, noise)
+}
+
 /// Dash one subpath, or one split piece, and expand every dash with the
 /// given band parameters.
 ///
@@ -265,6 +296,7 @@ pub(crate) fn expand_dashed_subpath(
         plan,
         band: band_buf,
         clip: clip_work,
+        folds,
         segs,
         kept,
         from,
@@ -341,8 +373,9 @@ pub(crate) fn expand_dashed_subpath(
             Some(c) => {
                 band_buf.truncate(0);
                 dots(band_buf);
-                crate::clip::clip_band(
+                crate::clip::clip_each(
                     band_buf,
+                    c.look,
                     c.source,
                     c.keep_inside,
                     c.accuracy,
@@ -640,10 +673,21 @@ pub(crate) fn expand_dashed_subpath(
             // outlines that overlap as they are.
             Some(c) => {
                 band_buf.truncate(0);
-                let band = Band::new(p, left, right, scratch, band_buf);
+                let mut band = Band::new(p, left, right, scratch, band_buf);
+                if !ring {
+                    band.unfold_with(folds);
+                }
                 expand_dash(band, els, ring, pivots, rounding, whole);
-                crate::clip::clip_band(
+                let clip_band = if ring {
+                    crate::clip::clip_band
+                } else {
+                    // One outline, or a few where the band folds, each
+                    // whole by itself.
+                    crate::clip::clip_each
+                };
+                clip_band(
                     band_buf,
+                    c.look,
                     c.source,
                     c.keep_inside,
                     c.accuracy,
@@ -656,6 +700,7 @@ pub(crate) fn expand_dashed_subpath(
                     expand_dash(band, &line, false, [None, None], Rounding::default(), None);
                     crate::clip::clip_band(
                         band_buf,
+                        c.look,
                         c.source,
                         c.keep_inside,
                         c.accuracy,
@@ -666,7 +711,10 @@ pub(crate) fn expand_dashed_subpath(
                 }
             }
             None => {
-                let band = Band::new(p, left, right, scratch, out);
+                let mut band = Band::new(p, left, right, scratch, out);
+                if !ring {
+                    band.unfold_with(folds);
+                }
                 expand_dash(band, els, ring, pivots, rounding, whole);
                 for (q, line) in [beside(0), beside(1)].into_iter().flatten() {
                     let band = Band::new(q, left, right, scratch, out);

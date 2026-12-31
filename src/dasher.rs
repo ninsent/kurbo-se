@@ -269,17 +269,9 @@ pub(crate) fn arclen(seg: &PathSeg) -> f64 {
     }
 }
 
-/// Cut the path `inner` into dashes: `kurbo::dash`, with curves measured
-/// by a [`Meter`] (see the module docs). `stash` is working storage, for
-/// the first dash of each subpath while the rest come out.
-pub(crate) fn dash<'a>(
-    inner: impl Iterator<Item = PathEl> + 'a,
-    dash_offset: f64,
-    dashes: &'a [f64],
-    stash: &'a mut Vec<PathEl>,
-    spans: Option<&'a mut Vec<Option<Span>>>,
-    meters: Option<&'a mut crate::fit::Meters>,
-) -> Dasher<'a, impl Iterator<Item = PathEl> + 'a> {
+/// Where the pattern stands `dash_offset` into it: the entry it is in, how
+/// much of that entry is left, and whether the entry is a dash.
+fn phase(dash_offset: f64, dashes: &[f64]) -> (usize, f64, bool) {
     // The offset, positive and less than a period. An odd-length pattern
     // repeats with dashes and gaps swapped, so its period is twice its sum.
     let period: f64 = dashes.iter().sum();
@@ -299,6 +291,47 @@ pub(crate) fn dash<'a>(
         dash_remaining += dashes[dash_ix];
         is_active = !is_active;
     }
+    (dash_ix, dash_remaining, is_active)
+}
+
+/// Whether the pattern is on at the start of the closed subpath `inner` and
+/// stays on until it is back there: one dash goes all the way round it, and
+/// [`dash`] gives it as a ring.
+///
+/// A dash that stops short of the start by no more than `noise` goes round
+/// too. The length of a path is a sum, and a pattern made to fit it is off
+/// by a rounding error as often as not.
+pub(crate) fn goes_round(
+    inner: impl Iterator<Item = PathEl>,
+    dash_offset: f64,
+    dashes: &[f64],
+    noise: f64,
+) -> bool {
+    let (_, mut left, is_active) = phase(dash_offset, dashes);
+    is_active
+        && kurbo::segments(inner).all(|seg| {
+            // No segment is shorter than its chord, so most patterns are
+            // told apart before any curve is measured.
+            if left + noise < (seg.end() - seg.start()).hypot() {
+                return false;
+            }
+            left -= arclen(&seg);
+            left + noise >= 0.0
+        })
+}
+
+/// Cut the path `inner` into dashes: `kurbo::dash`, with curves measured
+/// by a [`Meter`] (see the module docs). `stash` is working storage, for
+/// the first dash of each subpath while the rest come out.
+pub(crate) fn dash<'a>(
+    inner: impl Iterator<Item = PathEl> + 'a,
+    dash_offset: f64,
+    dashes: &'a [f64],
+    stash: &'a mut Vec<PathEl>,
+    spans: Option<&'a mut Vec<Option<Span>>>,
+    meters: Option<&'a mut crate::fit::Meters>,
+) -> Dasher<'a, impl Iterator<Item = PathEl> + 'a> {
+    let (dash_ix, dash_remaining, is_active) = phase(dash_offset, dashes);
     stash.clear();
     let mut spans = spans;
     if let Some(spans) = spans.as_deref_mut() {
@@ -1209,6 +1242,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`goes_round`] says a dash is a ring exactly where [`dash`] makes one.
+    #[test]
+    fn a_dash_goes_round_where_the_dasher_closes_it() {
+        let mut paths = polylines();
+        paths.push(Circle::new((50.0, 50.0), 30.0).to_path(1e-3));
+        let (mut rings, mut cut) = (0, 0);
+        for path in &paths {
+            let subpaths: Vec<_> = crate::normalize::subpaths(path.elements()).collect();
+            for els in subpaths {
+                if !crate::normalize::is_closed(els) {
+                    continue;
+                }
+                let len: f64 = kurbo::segments(els.iter().copied())
+                    .map(|seg| arclen(&seg))
+                    .sum();
+                for share in [0.3, 0.6, 0.99, 1.01, 1.6, 4.0] {
+                    for pattern in [
+                        &[share * len, 7.0][..],
+                        &[share * len],
+                        &[3.0, 5.0, share * len, 2.0],
+                    ] {
+                        for offset in [0.0, 3.0, 8.0, 11.0, 0.5 * len, -4.0] {
+                            let mut stash = Vec::new();
+                            let out: Vec<PathEl> =
+                                dash(els.iter().copied(), offset, pattern, &mut stash, None, None)
+                                    .collect();
+                            let ring = matches!(out.last(), Some(PathEl::ClosePath));
+                            assert_eq!(
+                                goes_round(els.iter().copied(), offset, pattern, 0.0),
+                                ring,
+                                "{pattern:?} from {offset} on {els:?}"
+                            );
+                            if ring { rings += 1 } else { cut += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rings > 20 && cut > 20, "{rings} rings, {cut} cut");
     }
 
     fn points(el: &PathEl) -> Vec<Point> {

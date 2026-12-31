@@ -14,13 +14,17 @@
 //! `(w/2, w/2)` reproduces centered stroking. `(0, w)` or `(w, 0)` makes one
 //! boundary the source path itself, copied exactly.
 //!
-//! Three deliberate differences from kurbo's stroker:
+//! Four deliberate differences from kurbo's stroker:
 //!
 //! - Join and cap arcs honor the caller's tolerance. kurbo hardcodes `1e-3`
 //!   there, marked `TODO: scale` upstream.
 //! - A boundary at distance `0` copies source segments verbatim instead of
 //!   calling the offsetter, and emits no join: its corner is the joint.
 //! - Round start caps are followed by an explicit `ClosePath`.
+//! - An open run's band on one side of the path does not cancel itself
+//!   where it is wider than the path's radius of curvature: what it sweeps
+//!   past the centers of curvature goes out as outlines of its own (see
+//!   [`crate::fold`]).
 //!
 //! The output is meaningful only under the nonzero winding rule.
 //!
@@ -63,6 +67,7 @@
 //! only a strip at least that long covers.
 
 use core::f64::consts::{FRAC_PI_2, PI};
+use core::ops::Range;
 
 use kurbo::common::solve_quadratic;
 use kurbo::offset::{offset_cubic, offset_cubic_pair};
@@ -71,6 +76,7 @@ use kurbo::{
     PathEl, PathSeg, Point, QuadBez, Vec2,
 };
 
+use crate::fold::Folds;
 use crate::math;
 
 /// Building a path without leaving this crate.
@@ -229,6 +235,11 @@ impl BandParams<'_> {
         self.d_left + self.d_right
     }
 
+    /// Whether one of the band's edges is the path.
+    fn one_sided(&self) -> bool {
+        self.d_left == 0.0 || self.d_right == 0.0
+    }
+
     fn at_crossing(&self, p: Point) -> bool {
         let e2 = self.crossing_eps * self.crossing_eps;
         self.crossings.iter().any(|c| (*c - p).hypot2() <= e2)
@@ -292,6 +303,11 @@ impl Pivot {
     /// The inner edge's element count out of a pair of boundary counts.
     fn pick(&self, rec: (usize, usize)) -> usize {
         if self.inner_left { rec.0 } else { rec.1 }
+    }
+
+    /// The outer edge's element count out of the same pair.
+    fn pick_outer(&self, rec: (usize, usize)) -> usize {
+        if self.inner_left { rec.1 } else { rec.0 }
     }
 
     /// Where along the path the cut turns.
@@ -424,6 +440,19 @@ pub(crate) struct Sweep {
     pub away: Vec2,
 }
 
+/// An inner corner cut by [`Band::inner_clip`], and what undoes the cut.
+#[derive(Copy, Clone)]
+struct Corner {
+    /// Whether it is on the left boundary.
+    left: bool,
+    /// The first element of the offset that leads into the corner.
+    from: usize,
+    /// The element that ends at the cut, and the one it was before if it is
+    /// not there for the cut alone.
+    cut: usize,
+    was: Option<PathEl>,
+}
+
 /// What lets a dash's curves be cut from the fitted offsets of the whole
 /// segments they are pieces of, for [`Band::run_dash`]; see [`crate::fit`].
 pub(crate) struct Whole<'a> {
@@ -475,6 +504,13 @@ pub(crate) struct Band<'a> {
     /// Whether the joint the band last passed got no join, for turning too
     /// little.
     unjoined: bool,
+    /// The inner corner the band last cut, until the next offset is there
+    /// to say where it is; see [`Band::meet`].
+    corner: Option<Corner>,
+    /// How many elements the left and right boundaries held where the last
+    /// drawing element's offsets start, and that element if it is a curve.
+    offsets_from: (usize, usize),
+    last_curve: Option<CubicBez>,
     /// Set while [`Band::run_dash`] runs.
     dash: bool,
     /// The dash's start and end edges where they are going round a
@@ -500,6 +536,9 @@ pub(crate) struct Band<'a> {
     /// from them (see [`crate::fit`]), and whether any was.
     whole: Option<Whole<'a>>,
     whole_cut: bool,
+    /// Where the edge off the path of a one-sided band runs backwards, for
+    /// [`Band::unfold_with`].
+    folds: Option<&'a mut Folds>,
 }
 
 impl<'a> Band<'a> {
@@ -531,6 +570,9 @@ impl<'a> Band<'a> {
             suppress_finish: false,
             inner_marks: [None, None],
             unjoined: false,
+            corner: None,
+            offsets_from: (0, 0),
+            last_curve: None,
             dash: false,
             pivots: [None, None],
             rounding: Rounding::default(),
@@ -541,7 +583,16 @@ impl<'a> Band<'a> {
             next_chord: Vec2::ZERO,
             whole: None,
             whole_cut: false,
+            folds: None,
         }
+    }
+
+    /// Have the band, of an open run, not cancel itself where it is wider
+    /// than the path's radius of curvature. `folds` is working storage.
+    #[inline]
+    pub(crate) fn unfold_with(&mut self, folds: &'a mut Folds) {
+        folds.clear();
+        self.folds = Some(folds);
     }
 
     /// Expand one dash: a single open run, cut from a longer path, as
@@ -611,6 +662,7 @@ impl<'a> Band<'a> {
                         let q = QuadBez::new(p0, p1, p2);
                         let (tan0, tan1) = tangents(&PathSeg::Quad(q));
                         self.join_into(tan0, p2 - p0);
+                        self.lead_into(q.raise());
                         self.do_curve(q.raise(), ix);
                         self.last_tan = tan1;
                     }
@@ -620,6 +672,7 @@ impl<'a> Band<'a> {
                         let c = CubicBez::new(p0, p1, p2, p3);
                         let (tan0, tan1) = tangents(&PathSeg::Cubic(c));
                         self.join_into(tan0, p3 - p0);
+                        self.lead_into(c);
                         self.do_curve(c, ix);
                         self.last_tan = tan1;
                     }
@@ -646,11 +699,30 @@ impl<'a> Band<'a> {
         self.next_chord = chord;
         let i = self.drawn;
         self.boundary = Some(i);
+        self.corner = None;
         self.do_join(tan0);
         self.mark(i);
+        self.offsets_from = (self.left.elements().len(), self.right.elements().len());
         self.boundary = None;
         self.prev_chord = chord;
         self.drawn += 1;
+    }
+
+    /// Before the curve `c` is offset: leave the inner corner that leads
+    /// into it as it was cut, if the curve's offset may turn back; see
+    /// [`Band::meet`].
+    fn lead_into(&mut self, c: CubicBez) {
+        if let Some(corner) = self.corner {
+            let d = if corner.left {
+                -self.p.d_left
+            } else {
+                self.p.d_right
+            };
+            if !runs_forwards(&c, d) {
+                self.corner = None;
+            }
+        }
+        self.last_curve = Some(c);
     }
 
     /// Record the boundaries' lengths for every pivot mark at drawing
@@ -685,6 +757,19 @@ impl<'a> Band<'a> {
 
     fn do_line(&mut self, tangent: Vec2, p1: Point) {
         let n = Self::unit_norm(tangent);
+        self.last_curve = None;
+        // Between two lines the corner is cut exactly.
+        if let Some(corner) = self.corner.filter(|c| c.was.is_none() || c.cut != c.from) {
+            let d = if corner.left {
+                -self.p.d_left
+            } else {
+                self.p.d_right
+            };
+            self.scratch[0].truncate(0);
+            self.scratch[0].start_at(self.last_pt + d * n);
+            self.scratch[0].line(p1 + d * n);
+            self.meet(corner.left, 0);
+        }
         self.left.line(p1 - self.p.d_left * n);
         self.right.line(p1 + self.p.d_right * n);
         self.last_pt = p1;
@@ -694,8 +779,17 @@ impl<'a> Band<'a> {
     /// offset of the whole segment it is a piece of, where there is one,
     /// and on its own otherwise.
     fn do_curve(&mut self, c: CubicBez, ix: usize) {
-        if self.whole.is_some() && self.cut_whole(c, ix) {
-            return;
+        if self.whole.is_some() {
+            // A whole fit is for offsets that do not turn back, and the
+            // segment is only looked at in three places for that.
+            let d = self.p.d_right - self.p.d_left;
+            let folds = match &mut self.folds {
+                Some(folds) if self.p.one_sided() => folds.has(&c, d),
+                _ => false,
+            };
+            if !folds && self.cut_whole(c, ix) {
+                return;
+            }
         }
         self.do_cubic(c);
     }
@@ -748,17 +842,20 @@ impl<'a> Band<'a> {
             cuts[side] = Some((fit, a, b));
         }
         for (side, cut) in cuts.into_iter().enumerate() {
+            if let Some((fit, a, b)) = cut {
+                whole.fits.write(fit, a, b, &mut self.scratch[0]);
+                self.meet(side == 0, 0);
+            }
             let boundary = if side == 0 {
                 &mut *self.left
             } else {
                 &mut *self.right
             };
-            let Some((fit, a, b)) = cut else {
+            if cut.is_none() {
                 // The band's edge on the path is the path.
                 boundary.curve(c.p1, c.p2, c.p3);
                 continue;
-            };
-            whole.fits.write(fit, a, b, &mut self.scratch[0]);
+            }
             let els = self.scratch[0].elements();
             let Some(PathEl::MoveTo(start)) = els.first().copied() else {
                 continue;
@@ -775,6 +872,36 @@ impl<'a> Band<'a> {
         self.last_pt = c.p3;
         self.whole_cut = true;
         Some(())
+    }
+
+    /// Continue the edge off the path of a one-sided band with the offset
+    /// of `c`, held in scratch, and note where it runs backwards.
+    #[inline]
+    fn take_offset_of(&mut self, c: &CubicBez, d: f64) {
+        self.take_offset(d < 0.0, 0);
+        let Some(folds) = &mut self.folds else {
+            return;
+        };
+        if !self.p.one_sided() || !crate::fold::may_fold(c, d) {
+            return;
+        }
+        let edge = if d < 0.0 {
+            &mut *self.left
+        } else {
+            &mut *self.right
+        };
+        let offset = &mut self.scratch[0];
+        let (n, first) = (
+            offset.elements().len(),
+            edge.elements().len() + 1 - offset.elements().len(),
+        );
+        let (tan0, tan1) = tangents(&PathSeg::Cubic(*c));
+        folds.find(&eased(c, tan0, tan1), d, self.p.tolerance, offset, first);
+        if offset.elements().len() != n {
+            // It was cut where it turns back.
+            edge.truncate(first);
+            edge.extend(offset.iter().skip(1));
+        }
     }
 
     fn do_cubic(&mut self, c: CubicBez) {
@@ -807,7 +934,7 @@ impl<'a> Band<'a> {
             continue_past_rounding(self.left, end);
         } else {
             offset_piece(c, -d_left, tolerance, &mut self.scratch[0]);
-            self.take_offset(true, 0);
+            self.take_offset_of(&c, -d_left);
         }
         if d_right == 0.0 {
             self.right.curve(c.p1, c.p2, c.p3);
@@ -815,7 +942,7 @@ impl<'a> Band<'a> {
             continue_past_rounding(self.right, end);
         } else {
             offset_piece(c, d_right, tolerance, &mut self.scratch[0]);
-            self.take_offset(false, 0);
+            self.take_offset_of(&c, d_right);
         }
         self.last_pt = c.p3;
     }
@@ -825,6 +952,7 @@ impl<'a> Band<'a> {
     /// not there, and then the offset.
     #[inline(always)]
     fn take_offset(&mut self, left: bool, held: usize) {
+        self.meet(left, held);
         let side = if left {
             &mut *self.left
         } else {
@@ -1074,8 +1202,8 @@ impl<'a> Band<'a> {
     /// unlimited. For a corner between two line segments it is exact: the
     /// incoming strip end (a `LineTo`) is rewritten to `X`, and the
     /// outgoing offset line passes through `X` on its way to the next
-    /// point. Curve neighbours reconnect through a healing line in
-    /// `do_cubic`, which leaves a bounded remnant of the poke.
+    /// point. Beside a curve it is a first guess, which [`Band::meet`]
+    /// moves once the next offset is there.
     ///
     /// Returns `false` for near-reversals, where the intersection shoots
     /// off to infinity; the caller then falls back to the regular join.
@@ -1113,17 +1241,95 @@ impl<'a> Band<'a> {
         if !x.is_finite() || (x - p0).hypot2() > (CLIP_LIMIT * d) * (CLIP_LIMIT * d) {
             return false;
         }
+        let (side, from) = if left {
+            (&mut *self.left, self.offsets_from.0)
+        } else {
+            (&mut *self.right, self.offsets_from.1)
+        };
+        let mut was = None;
+        if let Some(el @ PathEl::LineTo(_)) = side.elements_mut().last_mut() {
+            was = Some(*el);
+            *el = PathEl::LineTo(x);
+        } else {
+            side.line(x);
+        }
+        let cut = side.elements().len() - 1;
+        if self.last_curve.is_none_or(|c| runs_forwards(&c, sign * d)) {
+            self.corner = Some(Corner {
+                left,
+                from,
+                cut,
+                was,
+            });
+        }
+        true
+    }
+
+    /// Move the inner corner the band has just cut to where its two offsets
+    /// cross, now that the second is there, in scratch path `held`.
+    ///
+    /// [`Band::inner_clip`] cuts where the tangents of the two offsets at
+    /// the corner cross. An offset that curves leaves its tangent, and the
+    /// two cross elsewhere. Where it curves away from the other, that is
+    /// nearer the corner, and the cut took off a part of the strip beside
+    /// the other that nothing else covers. Between a side and a curve that
+    /// meet at 21 degrees, stroked 15 wide, that was a gap some 45 long.
+    ///
+    /// The cut stays where the two do not cross, or cross more than once,
+    /// and beside a curve that turns more tightly than the band is wide. The
+    /// offset of such a curve runs backwards for a part of it, and what it
+    /// crosses there is no corner of the band.
+    fn meet(&mut self, left: bool, held: usize) {
+        let Some(corner) = self.corner.take_if(|corner| corner.left == left) else {
+            return;
+        };
         let side = if left {
             &mut *self.left
         } else {
             &mut *self.right
         };
-        if let Some(PathEl::LineTo(p)) = side.elements_mut().last_mut() {
-            *p = x;
+        let offset = &mut self.scratch[held];
+        let clipped = side.elements()[corner.cut];
+        if let Some(was) = corner.was {
+            side.elements_mut()[corner.cut] = was;
         } else {
-            side.line(x);
+            side.truncate(corner.cut);
         }
-        true
+        let Some([(i, s), (j, t)]) = sole_crossing(
+            side.elements(),
+            corner.from,
+            offset.elements(),
+            self.p.tolerance,
+        ) else {
+            if corner.was.is_some() {
+                side.elements_mut()[corner.cut] = clipped;
+            } else {
+                side.extend([clipped]);
+            }
+            return;
+        };
+        cut_back(side, i, s);
+        cut_front(offset, j, t);
+        if let Some(at) = side.elements().last().and_then(|el| el.end_point()) {
+            offset.elements_mut()[0] = PathEl::MoveTo(at);
+        }
+        // The offset of the element being drawn starts here.
+        let len = side.elements().len();
+        let drawing = self.drawn - 1;
+        for (pivot, marked) in self.pivots.iter().zip(&mut self.marked) {
+            if let Some(pivot) = pivot {
+                for (&m, rec) in pivot.marks.iter().zip(marked.iter_mut()) {
+                    if m == drawing {
+                        *(if left { &mut rec.0 } else { &mut rec.1 }) = len;
+                    }
+                }
+            }
+        }
+        if left {
+            self.offsets_from.0 = len;
+        } else {
+            self.offsets_from.1 = len;
+        }
     }
 
     /// Bevel connection to the new segment's start offsets (both sides).
@@ -1151,6 +1357,20 @@ impl<'a> Band<'a> {
         } else {
             self.pivot()
         };
+        let folds = self.folds.as_deref_mut().filter(|f| !f.is_empty());
+        let folded = folds.is_some();
+        if let Some(folds) = folds {
+            let d = self.p.d_right - self.p.d_left;
+            let side = if d > 0.0 {
+                &mut *self.right
+            } else {
+                &mut *self.left
+            };
+            let [scratch, loops] = &mut *self.scratch;
+            loops.truncate(0);
+            let butt = [self.p.start_cap, self.p.end_cap].map(|cap| cap == Cap::Butt);
+            folds.unfold(side, d, self.p.tolerance, butt, scratch, loops);
+        }
         self.out.extend(self.left.iter());
 
         let right_els = self.right.elements();
@@ -1243,6 +1463,9 @@ impl<'a> Band<'a> {
                 Cap::Square => square_cap(self.out, true, mid_start, cap_n_start),
             }
         }
+        if folded {
+            self.out.extend(self.scratch[1].iter());
+        }
 
         self.left.truncate(0);
         self.right.truncate(0);
@@ -1264,6 +1487,7 @@ impl<'a> Band<'a> {
         if self.pivots.iter().all(Option::is_none) {
             return [None, None];
         }
+        let folded = self.folds.as_ref().is_some_and(|f| !f.is_empty());
         // Marks at the run's end.
         let lens = (self.left.elements().len(), self.right.elements().len());
         for (pivot, marked) in self.pivots.iter().zip(&mut self.marked) {
@@ -1303,6 +1527,11 @@ impl<'a> Band<'a> {
                 let n = els.len();
                 side.elements_mut().copy_within(i + 1..n, i);
                 side.truncate(n - 1);
+                if folded && left == (self.p.d_left > 0.0) {
+                    if let Some(folds) = &mut self.folds {
+                        folds.follow(i..i + 1, -1);
+                    }
+                }
                 for marked in &mut self.marked {
                     for rec in marked.iter_mut() {
                         let m = if left { &mut rec.0 } else { &mut rec.1 };
@@ -1335,6 +1564,9 @@ impl<'a> Band<'a> {
                 continue;
             }
             let shift = straighten(side, m1, m2);
+            if folded && pivot.inner_left == (self.p.d_left > 0.0) {
+                self.follow(m1..m2, shift);
+            }
             for marked in &mut self.marked {
                 for rec in marked.iter_mut() {
                     let m = if pivot.inner_left {
@@ -1376,6 +1608,11 @@ impl<'a> Band<'a> {
             };
             let at_inner = pivot.inner_at(pivot.x, track[k]);
             let ws_in = pivot.pick(self.marked[k][0]);
+            // The outer edge is cut inside the window too. The run may go on
+            // past the window at the dash's end, and start before it at its
+            // start, to cover a square cap's reach.
+            let ws_out = pivot.pick_outer(self.marked[k][0]);
+            let we_out = pivot.pick_outer(self.marked[k][3]);
             let out_dir = if pivot.inner_left {
                 Self::unit_norm(pivot.t_start)
             } else {
@@ -1387,6 +1624,7 @@ impl<'a> Band<'a> {
             let (sin, cos) = (math::sin(turned), math::cos(turned));
             let dir = rotated(out_dir, sin, cos);
             let reach = 4.0 * (width + pivot.before + pivot.after);
+            let before = if folded { self.offset_len() } else { 0 };
             let (inner, outer) = if pivot.inner_left {
                 (&mut *self.left, &mut *self.right)
             } else {
@@ -1403,7 +1641,8 @@ impl<'a> Band<'a> {
                 let window = drawn_len(&inner.elements()[ws_in.max(1) - 1..]);
                 trim_back(inner, window - at_inner);
                 let at = inner.elements().last().and_then(|el| el.end_point());
-                if let Some((i, t)) = at.and_then(|at| ray_hit(outer, at, dir, reach)) {
+                let span = ws_out..outer.elements().len();
+                if let Some((i, t)) = at.and_then(|at| ray_hit(outer, span, at, dir, reach)) {
                     cut_back(outer, i, t);
                 }
                 (at, outer.elements().last().and_then(|el| el.end_point()))
@@ -1413,11 +1652,20 @@ impl<'a> Band<'a> {
                 let lead_in = drawn_len(&inner.elements()[..ws_in.max(1)]);
                 trim_front(inner, lead_in + at_inner);
                 let at = inner.elements().first().and_then(|el| el.end_point());
-                if let Some((i, t)) = at.and_then(|at| ray_hit(outer, at, dir, reach)) {
+                if let Some((i, t)) = at.and_then(|at| ray_hit(outer, 1..we_out, at, dir, reach)) {
                     cut_front(outer, i, t);
                 }
                 (at, outer.elements().first().and_then(|el| el.end_point()))
             };
+            if folded {
+                let after = self.offset_len();
+                if k == 1 {
+                    self.follow(after..before.max(after), 0);
+                } else {
+                    let cut = before - after;
+                    self.follow(0..cut + 1, -(cut as isize));
+                }
+            }
             let (Some(at), Some(far)) = (at, far) else {
                 continue;
             };
@@ -1438,6 +1686,23 @@ impl<'a> Band<'a> {
             caps[k] = Some((if k == 1 { ahead } else { -ahead }, on_path));
         }
         caps
+    }
+
+    /// Tell the folds of the edge off the path that `gone` of its elements
+    /// were taken out and the later ones moved by `shift`.
+    fn follow(&mut self, gone: core::ops::Range<usize>, shift: isize) {
+        if let Some(folds) = &mut self.folds {
+            folds.follow(gone, shift);
+        }
+    }
+
+    /// How many elements the edge off the path of a one-sided band has.
+    fn offset_len(&self) -> usize {
+        if self.p.d_left > 0.0 {
+            self.left.elements().len()
+        } else {
+            self.right.elements().len()
+        }
     }
 
     /// The bevel chord of the corner that the dash's start (0) or end (1)
@@ -1889,10 +2154,23 @@ fn curve_crossings(seg: &PathSeg, at: Point, dir: Vec2) -> ([f64; 4], usize) {
 /// corner, the cut of a dash edge that lies exactly on the vertex runs from
 /// the inner corner straight through the vertex. So a ray with no other
 /// crossing takes the first joint that lies on it.
-fn ray_hit(side: &BezPath, at: Point, dir: Vec2, reach: f64) -> Option<(usize, f64)> {
+///
+/// Only the elements of `side` in `span` are looked at. A dash that goes
+/// nearly all the way round a contour passes the corner its one end is in
+/// a second time with its other end, or comes within the ray's reach of it.
+/// The place wanted is on the stretch of `side` in the edge's own window,
+/// not on the first stretch the ray meets.
+fn ray_hit(
+    side: &BezPath,
+    span: Range<usize>,
+    at: Point,
+    dir: Vec2,
+    reach: f64,
+) -> Option<(usize, f64)> {
     let els = side.elements();
+    let span = span.start.max(1)..span.end.min(els.len());
     let mut best: Option<(f64, usize, f64)> = None;
-    for i in 1..els.len() {
+    for i in span.clone() {
         let Some(p0) = els[i - 1].end_point() else {
             continue;
         };
@@ -1911,7 +2189,7 @@ fn ray_hit(side: &BezPath, at: Point, dir: Vec2, reach: f64) -> Option<(usize, f
         // How far off the ray a joint may lie and still be on it: far less
         // than anything drawn, far more than a crossing is ever misplaced.
         let slack = 1e-7 * reach;
-        for i in 1..els.len() {
+        for i in span {
             let (Some(p0), Some(p1)) = (els[i - 1].end_point(), els[i].end_point()) else {
                 continue;
             };
@@ -1948,6 +2226,67 @@ fn cut_back(side: &mut BezPath, i: usize, t: f64) {
     if t < 1.0 {
         side.elements_mut()[i] = seg_el(&seg.subsegment(0.0..t));
     }
+}
+
+/// Whether the offset of `c` by `d`, along kurbo's normal, is sure to run
+/// the way the curve does all along: whether the curve nowhere turns
+/// towards it on a radius as short as `d`.
+fn runs_forwards(c: &CubicBez, d: f64) -> bool {
+    // The offset moves `1 − κ·d` times as fast as the curve. The curve's
+    // velocity is three times the quadratic that the legs of its polygon
+    // control, and `κ·|v|³` two thirds of the one that `v0×v1`, `v0×v2 / 2`
+    // and `v1×v2` do. A quadratic stays between its controls. `k` is
+    // `2/3·d`, over the share of the curve that is looked at.
+    fn bounded([v0, v1, v2]: [Vec2; 3], k: f64, depth: u32) -> bool {
+        let most = (k * v0.cross(v1))
+            .max(0.5 * k * v0.cross(v2))
+            .max(k * v1.cross(v2));
+        let chord = v0 + v1 + v2;
+        let slowest = v0.dot(chord).min(v1.dot(chord)).min(v2.dot(chord));
+        let len2 = chord.hypot2();
+        if slowest > 0.0
+            && (most <= 0.0 || most * len2 * math::sqrt(len2) < slowest * slowest * slowest)
+        {
+            return true;
+        }
+        let (a, b) = (v0.lerp(v1, 0.5), v1.lerp(v2, 0.5));
+        let m = a.lerp(b, 0.5);
+        depth > 0
+            && bounded([v0, a, m], 2.0 * k, depth - 1)
+            && bounded([m, b, v2], 2.0 * k, depth - 1)
+    }
+    let legs = [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2];
+    bounded(legs, 2.0 / 3.0 * d, 5)
+}
+
+/// Where the open runs `a`, from its drawing element `from` on, and `b`
+/// cross, if they do in one place only: the element and the parameter on
+/// each.
+fn sole_crossing(
+    a: &[PathEl],
+    from: usize,
+    b: &[PathEl],
+    accuracy: f64,
+) -> Option<[(usize, f64); 2]> {
+    let seg = |els: &[PathEl], i: usize| seg_from(els[i - 1].end_point()?, els[i]);
+    let mut found = None;
+    for i in from.max(1)..a.len() {
+        let sa = seg(a, i)?;
+        let box_a = crate::clip::control_box(&sa);
+        for j in 1..b.len() {
+            let sb = seg(b, j)?;
+            if !crate::broad::overlaps(box_a, crate::clip::control_box(&sb), 0.0) {
+                continue;
+            }
+            for (s, t) in crate::split::segment_pair_params(&sa, &sb, false, false, accuracy) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some([(i, s), (j, t)]);
+            }
+        }
+    }
+    found
 }
 
 /// Cut everything before parameter `t` of its drawing element `i` off the
@@ -2091,7 +2430,7 @@ fn continue_to(side: &mut BezPath, pt: Point) {
 /// worked out again, and lines an ulp long between such points cross one
 /// another at random: four of them at each corner of a rounded rectangle,
 /// which sent it down the slow path of the region construction.
-fn continue_past_rounding(side: &mut BezPath, pt: Point) {
+pub(crate) fn continue_past_rounding(side: &mut BezPath, pt: Point) {
     let there = side
         .elements()
         .last()
@@ -2348,7 +2687,7 @@ fn uncross(path: &mut BezPath) {
 }
 
 /// Append `elements` (an open `MoveTo`-led run) to `out`, reversed.
-fn extend_reversed(out: &mut BezPath, elements: &[PathEl]) {
+pub(crate) fn extend_reversed(out: &mut BezPath, elements: &[PathEl]) {
     for i in (1..elements.len()).rev() {
         let end = elements[i - 1].end_point().unwrap();
         match elements[i] {

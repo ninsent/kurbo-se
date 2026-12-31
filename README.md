@@ -76,12 +76,23 @@ Width profiles are out of scope.
   round joins need.
 - Self-intersecting contours (bowtie, figure-eight) are split at their
   crossings. Each lobe resolves against the fill on its own.
+- Edges inside the fill are part of the path like any other: a contour
+  nested in another of the same direction, the overlap of two shapes in one
+  path, the pentagon in a pentagram. A centered stroke draws them, as SVG
+  does. An inside stroke has fill on both sides of such an edge and goes `w`
+  to each, and an outside stroke has nothing to do there. Dashes follow the
+  same rule. So a letter drawn from overlapping parts shows the edges of
+  its parts. To stroke only its outline, unite the parts first.
 - Open subpaths: inside/outside is geometrically undefined there. kurbo-se
   maps `Inside` to the right of travel and `Outside` to the left, following
   the SVG Strokes draft, and `side` sets it explicitly. Open subpaths are
   banded independently of the closed contours' region construction. A
   nearby open subpath never carves into a closed contour's band; overlaps
   add under nonzero winding.
+- Bands of dashes and of open subpaths, on one side: the band is what the
+  path's normals cover on their way out to the width. Where the path curves
+  more tightly than the band is wide, the normals cross at the center of
+  curvature and go on past it, and the band has no hole there.
 - Dashing order: the side is resolved from the undashed subpath. Dashes are
   cut from the original centerline, so their lengths do not change with
   alignment. Each dash is then expanded on its own and masked by the fill,
@@ -139,8 +150,8 @@ release):
 | circle (62 segs), inside, solid | 14 µs |
 | circle, inside, dashed + round dash caps | 32 µs (26 µs with a reused context) |
 | donut (124 segs, hole), inside, solid | 36 µs |
-| 40-cubic wavy path, inside, solid | 33 µs |
-| 40-cubic wavy path, inside, dashed | 44 µs |
+| 40-cubic wavy path, inside, solid | 59 µs |
+| 40-cubic wavy path, inside, dashed | 61 µs |
 | 750-tooth gear, inside, width 8 | 5.4 ms (round joins: 8.9 ms) |
 | circle drawn as 4,000 tiny lines, inside, width 4 | 0.57 ms |
 | raw freehand trace (2,000 points), inside, width 3 | 91 µs |
@@ -214,13 +225,15 @@ construction here avoids. The impl documents the details.
 ## Relationship to kurbo
 
 kurbo-se reuses kurbo's public machinery: `offset_cubic` (the
-error-controlled, cusp-aware offsetter), `dash`, `Arc`, `Join`/`Cap`, and
-the subpath plumbing. It reimplements what is private: join and cap
-emission, generalized from kurbo's symmetric stroker to independent
-per-side distances, plus robust endpoint tangents and collinear-cubic
-handling. The geometry conventions match kurbo's exactly. kurbo is
-dual-licensed Apache-2.0/MIT by the Kurbo Authors; this crate follows both
-the license and, gratefully, the design.
+error-controlled, cusp-aware offsetter), `Join`/`Cap`, and the subpath
+plumbing. It reimplements what is private: join and cap emission,
+generalized from kurbo's symmetric stroker to independent per-side
+distances, plus robust endpoint tangents and collinear-cubic handling. Two
+public pieces are ported rather than called: `dash`, to measure curves
+faster, and the cutting of circular arcs, so that the `libm` feature draws
+the same arcs on every target. The geometry conventions match kurbo's
+exactly. kurbo is dual-licensed Apache-2.0/MIT by the Kurbo Authors; this
+crate follows both the license and, gratefully, the design.
 
 ## Known limitations
 
@@ -235,20 +248,21 @@ the license and, gratefully, the design.
   winding-additive band on self-intersecting contours, because splitting
   them would change moderate-width output away from kurbo/SVG parity. At
   extreme widths their inverted inner boundaries can still cancel.
-- Interleaved self-intersections: a contour whose crossings nest
-  irregularly (a pretzel) decomposes only partially into lobes. The result
-  stays finite and contained, but the lobe split is not guaranteed minimal.
-- Overlapping lobes of one contour: where a self-intersecting contour
-  overlaps itself and the fill winds twice, the erosion inside the
-  double-wound part may still paint.
+- Dashes on interleaved self-intersections: a contour whose crossings nest
+  irregularly (a pretzel) decomposes only partially into the pieces its
+  dashes are cut on. They keep to their side of the fill.
 - Dashed strokes at extreme widths: dashes are expanded as open bands and
-  masked by the fill. They stay contained but do not saturate the way
-  solid closed contours do. Where the shape is thinner than the weight a
-  dash covers it, but neighbouring dashes do not merge into a solid fill.
-- Gap-free "dash" patterns: a pattern whose single dash swallows an entire
-  closed contour (dash ≥ perimeter, zero gap) expands as an unmasked ring
-  and can cross the fill boundary at extreme widths. That pattern means
-  "not dashed"; drop `dash` instead.
+  masked by the fill. A dash on one side paints all that its normals reach
+  within the width, also past the path's center of curvature, so where the
+  shape is thinner than the weight, or curves more tightly than it, the
+  dash covers it. It does not saturate the way solid closed contours do:
+  what lies past a dash's two ends stays unpainted, so neighbouring dashes
+  do not merge into a solid fill.
+- Centered dashes and centered open strokes at extreme widths: they keep
+  the band kurbo's stroker makes, which past the path's radius of curvature
+  cancels itself on the inside of the turn. A circle of radius 60 with one
+  dash nearly all the way round, centered and 200 wide, lacks 6% of its
+  paint, about the middle, as it does with kurbo.
 - Dash masking is tolerance-driven: a dash band that leaves the fill by
   less than `tolerance` is left alone. On any convex curve every cap pokes
   out by a fraction of the local sagitta. A finer tolerance tightens the
@@ -291,8 +305,8 @@ Written by Nursultan Akim — <contact@nursultan.me> ·
 <https://github.com/ninsent/kurbo-se>
 
 Built on [kurbo] by Raph Levien and the Kurbo Authors. kurbo's offset
-engine, dashing, and path plumbing do the heavy lifting here, and this
-crate follows kurbo's geometric conventions exactly.
+engine and path plumbing do the heavy lifting here, the dasher is a port of
+kurbo's, and this crate follows kurbo's geometric conventions exactly.
 
 ## License
 

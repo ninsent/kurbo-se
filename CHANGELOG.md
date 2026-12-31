@@ -2,6 +2,148 @@
 
 This changelog follows <https://keepachangelog.com/en/>.
 
+## 0.3.2 (2026-12-31)
+
+Strokes follow their definition on paths whose contours are not the
+outline of their fill, and dashes do where the stroke is wide. The API is
+unchanged. On paths where every contour is an edge of the fill, which is
+nearly all of them, solid strokes of closed contours paint what they did,
+nearly all of them to the bit. Dashes there, and open paths stroked on one
+side, change where the fixes below say so.
+
+Letters drawn from overlapping parts can look different. Inside and
+centered strokes now show the edges of the parts within the letter, as in
+Inter's `4`, where they were partly missing before. To stroke only a
+letter's outline, unite its parts first.
+
+### Fixed
+
+- A contour nested in another of the same direction is stroked. The region
+  construction knows a contour as the edge between fill and void, and this
+  one has the fill on both sides. Centered it had no band at all, and
+  inside and outside painted it solid: the coin in the middle of a banknote
+  icon vanished. The same went for the stretch of a contour that lies
+  inside another one it crosses, for the double-wound middle of a
+  pentagram, and for contours that share an edge in the same direction or
+  lie on top of each other. The outline of the fill is now worked out
+  where contours meet, and strokes inside and outside are built from it.
+  An edge inside the fill is part of the path still: a centered stroke
+  draws it, as SVG does, and an inside stroke goes its width to either
+  side. So a letter drawn from overlapping parts shows their edges, where
+  they were partly missing before; unite the parts first to stroke only
+  its outline. Over 45 shapes, most of them such, at three widths and three
+  alignments, 177 of 405 strokes had points painted wrongly, and now 2
+  have, by a sliver.
+- Dashes go by the same outline. On an edge inside the fill an inside
+  stroke's dashes reach to both sides, like the solid stroke, where they
+  had one. A dash on a contour that crosses another keeps to its side of
+  the fill beyond the crossing.
+- `StrokeStyle::side` is a side of each contour, whatever the others do.
+  On nested and crossing contours the path was stroked as if inside or
+  outside were meant.
+- Strokes thinner than twice the tolerance no longer fill two shapes that
+  share part of an edge.
+- Overlapping dots of a dash pattern with zero-length dashes are masked by
+  the fill. Two dots that touched were taken for the two loops of a ring,
+  which passed as it was.
+- A dash that goes all the way round a closed contour stays on its side of
+  the fill at any width. Such a dash is the last frame of a stroke drawing
+  itself on. It was expanded as a ring of its own that nothing masked, so
+  past the local thickness it left the fill on the far side: a circle of
+  radius 40 stroked 100 wide inside had 6,200 units² painted outside it,
+  and most of its own disk left empty. It now takes the solid stroke's
+  construction, and is the solid stroke element for element where the path
+  is a single contour. Where the path's other contours are still cut into
+  dashes, as while a donut draws itself on, it is masked by the fill as
+  they are. A dash that falls short of the contour's length by a rounding
+  error counts as going round.
+- A dash wide enough to go over a hole leaves the hole open. The mask looked
+  at where the dash's edge meets the fill's, and an edge that passes the
+  hole by does not meet it, so the hole was painted.
+- A dash that covers most of a closed contour keeps its stroke when the
+  stroke is wide. Both ends of such a dash can be going round the same
+  corner. The cut that ends the dash there looked for its place along the
+  whole outer edge of the dash, met the edge's first pass of that corner,
+  where the dash starts, and cut off everything in between. A rectangle of
+  160 by 100 stroked outside, with a dash 480 long, painted 10,700 units² at
+  width 20 and 255 at width 30, and with round dash caps the scrap that was
+  left could lie on the wrong side of the fill. These are the frames just
+  before a stroke that draws itself on closes. A cut now only looks along
+  the stretch of the edge in its own corner. Inside, outside and centered
+  strokes all had the fault, but for round dash caps on a centered stroke,
+  which turn no such cut. A short dash whose outline folds back past its
+  own end, as at a corner between tight curves, lost paint the same way.
+- A dash wider than its path's radius of curvature has no hole. Past the
+  center of curvature the edge of the band turns inside out, and the
+  winding of what lies beyond cancelled the band's own wherever a dash was
+  long enough for the two to meet. A circle of radius 60 stroked 110 wide
+  inside, with a dash 371 of its 377 round, painted 3,650 units² of the
+  11,260 the dash covers, and 125 wide, where the mask cuts the band as
+  well, 180. These are the frames just before a stroke that draws itself on
+  closes. The stretch past the center now goes out as an outline of its
+  own, wound the way the band is, and each is masked by itself. Inside a
+  circle, an ellipse or a rounded rectangle a dash now paints all that it
+  covers at any width, to the tolerance. It holds for dashes inside and
+  outside, for strokes with a `side`, and for the solid one-sided stroke of
+  an open path, which is the same band and had the same hole. Where nothing
+  curves that tightly the outline is the same as before, to the bit.
+  Centered strokes keep kurbo's band, as they do on purpose.
+- A one-sided dash wider than a side of the shape stays on its side of the
+  fill. Past a corner whose next side is shorter than the band is wide, the
+  band's inner edge goes back to the corner. At a right angle that takes it
+  along the first side, which is the fill's own edge, and the mask kept that
+  stretch twice. With two pieces to follow one, the loops were joined up
+  wrongly, straight across the outside of the fill: a dash of 198 on
+  `M20,20H180V70H80V160H20Z`, stroked 70 wide inside, had 774 units² painted
+  outside it, and 1,486 with square caps. Outside strokes did the same in a
+  notch. Each stretch of the edge is now kept once, where the band is beside
+  it. A dash on a bar thinner than its stroke gains the corner this cut off:
+  9.5 units² on a bar 3.8 thick stroked 4 wide.
+- A square dash cap that runs on past a crossing of the path with itself is
+  cut along the fill's edge. One side of such a cap lies on that edge with
+  the cap on the wrong side of it, so the mask turned it down, but it still
+  counted as covering the edge, and the edge was left out as well. The dash
+  closed straight across the tip of the lobe beside it: 146 units² inside
+  the fill for a bowtie stroked 25 wide outside. The same gap cost narrow
+  dashes a sliver at sharp corners, under a unit² on a 24-pointed star.
+- An inside dash round a sharp corner between a side and a curve, or
+  between two curves, stays in the fill. Its inner edge leaves the fill
+  across one side of such a corner and comes back across it, and between the
+  two the band is not beside that side, but the mask kept the side whole. A
+  dash of 380 round the curved side of
+  `M20,20H180V180H20C100,150 100,50 20,20Z`, stroked 5 wide, painted 2,460
+  units² on the far side of the curve. The band's shared edge is now cut
+  where the rest of its outline crosses it.
+- A stroke on one side of the path covers the inside of a corner beside a
+  curve. The band's inner edge was cut where the two sides' offsets would
+  cross if they went on straight, which is right between straight sides. A
+  curve leaves its tangent, and beside it the cut left a strip of the other
+  side unpainted: 300 units² for a dash of 380 round that same curved side,
+  stroked 15 wide inside. The corner is now where the offsets themselves
+  cross. Open paths stroked on one side, solid or dashed, had the same gap.
+  A curve that turns more tightly than the stroke is wide keeps the old cut.
+
+### Performance
+
+- Finding out whether contours meet costs a path of several contours up to
+  5%: a donut inside takes 6.5 µs where it took 6.2, and a hundred tiles
+  edge to edge 199 where they took 192. A path of one contour takes what it
+  did.
+- Shapes that were stroked wrongly take what the right stroke takes, which
+  has more edges to draw. A coin in a frame takes 7.2 µs inside and not 4.5,
+  Inter's `4` 40 and not 16, and sixty lines crossing each other hundreds of
+  times 4.4 ms and not 1.6. Outside and centered strokes got cheaper as
+  often: two crossing bars centered take 6.8 µs and not 13.6.
+- Dashes inside such shapes take up to about three times what they did, since
+  a dash astride an edge of the fill has to be cut by it. A pentagram stroked
+  8 wide in dashes of 12 and gaps of 6 with round caps takes 67 µs inside
+  where it took 37, and two crossing bars 43 where they took 15.
+- A one-sided band round a turn tighter than it is wide, dashed or on an
+  open path, takes longer, and its outline is about twice as long: 40 tight
+  waves stroked 8 wide inside take 51 µs where they took 34, and dashed 71
+  where they took 59. Dashes that turn less tightly than they are wide take
+  what they did, to within 5%.
+
 ## 0.3.1 (2026-12-22)
 
 Built for kurbo 0.13.2, and requires it. The API is unchanged.

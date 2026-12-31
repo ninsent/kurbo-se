@@ -12,8 +12,8 @@
 //! Approximation error that close to the boundary is expected and
 //! harmless.
 
-use kurbo::{BezPath, Circle, Join, ParamCurveNearest, Point, Rect, Shape};
-use kurbo_se::{StrokeAlignment, StrokeStyle, stroke_aligned};
+use kurbo::{BezPath, Cap, Circle, Join, ParamCurveNearest, Point, Rect, Shape};
+use kurbo_se::{DashStyle, StrokeAlignment, StrokeStyle, stroke_aligned};
 
 const TOL: f64 = 1e-3;
 
@@ -887,6 +887,12 @@ fn overlapping_contours_keep_their_bands() {
     let p = BezPath::from_svg(INTER_FOUR).expect("valid path data");
     for tol in [1.0 / 16.0, 0.25] {
         check_center_at("inter-4", &p, 2.0, 96, tol);
+        // A band 2 wide is all within the slack of its edges, so what is
+        // missing from it does not show: the stem had none inside the bar.
+        for w in [8.0, 20.0] {
+            check_center_at("inter-4", &p, w, 96, tol);
+            check_at("inter-4", &p, w, 96, tol);
+        }
     }
 }
 
@@ -958,4 +964,146 @@ fn bars_thinner_than_the_band_fill_solid() {
             StrokeAlignment::Inside,
         );
     }
+}
+
+/// Check a dashed stroke of `path` against what is certain of it: it keeps
+/// to its side of the fill, and it covers all of that side within reach of
+/// `whole`, the contours that one dash goes all the way round. Where that
+/// is every contour, it paints nothing else.
+fn check_dashed(name: &str, path: &BezPath, whole: &BezPath, w: f64, dash: [f64; 2]) {
+    const GRID: usize = 56;
+    let every = whole == path;
+    for alignment in [
+        StrokeAlignment::Center,
+        StrokeAlignment::Inside,
+        StrokeAlignment::Outside,
+    ] {
+        let reach = if alignment == StrokeAlignment::Center {
+            0.5 * w
+        } else {
+            w
+        };
+        let slack = (reach * 0.06).max(1.5);
+        let bbox = path.bounding_box().inflate(reach + 6.0, reach + 6.0);
+        // What each sample must be, once for both caps.
+        let samples: Vec<(Point, bool, bool)> = (0..GRID * GRID)
+            .map(|i| {
+                let at = |k: usize| (k as f64 + 0.5) / GRID as f64;
+                Point::new(
+                    bbox.x0 + at(i % GRID) * bbox.width(),
+                    bbox.y0 + at(i / GRID) * bbox.height(),
+                )
+            })
+            .filter(|&p| dist_to_path(path, p) > 0.5)
+            .filter_map(|p| {
+                let d = dist_to_path(whole, p);
+                let filled = path.winding(p) != 0;
+                let side = match alignment {
+                    StrokeAlignment::Center => true,
+                    StrokeAlignment::Inside => filled,
+                    StrokeAlignment::Outside => !filled,
+                };
+                ((d - reach).abs() >= slack).then_some((p, side, d < reach))
+            })
+            .collect();
+        for cap in [Cap::Butt, Cap::Round] {
+            let style = StrokeStyle::new(w)
+                .with_alignment(alignment)
+                .with_join(Join::Round)
+                .with_dash(DashStyle::from_pattern(dash).with_cap(cap));
+            let out = stroke_aligned(path, &style, 0.01);
+            for &(p, side, near) in &samples {
+                let got = out.winding(p) != 0;
+                let label = format!("{name}/{alignment:?}/{cap:?} w={w} at {p:?}");
+                assert!(side || !got, "{label}: on the wrong side of the fill");
+                assert!(got || !(side && near), "{label}: not painted");
+                assert!(near || !(every && got), "{label}: painted out of reach");
+            }
+        }
+    }
+}
+
+/// A plate with one hole near its corner.
+fn plate_and_hole() -> (BezPath, BezPath) {
+    let hole = Circle::new((62.0, 58.0), 12.0)
+        .to_path(1e-6)
+        .reverse_subpaths();
+    let mut plate = Rect::new(20.0, 20.0, 220.0, 160.0).to_path(0.1);
+    plate.extend(hole.iter());
+    (plate, hole)
+}
+
+/// A dash all the way round a closed contour is the contour's solid stroke
+/// at any width: it fills a shape thinner than itself, and it does not
+/// leave it on the far side. It used to be a ring of its own that nothing
+/// masked. On a circle of radius 40 stroked 100 wide inside, that painted
+/// 6,200 units² outside the circle and left most of the circle empty.
+#[test]
+fn a_dash_all_the_way_round_keeps_to_its_side() {
+    let shapes = [
+        ("circle", Circle::new((100.0, 100.0), 40.0).to_path(1e-6)),
+        ("rect", Rect::new(40.0, 80.0, 160.0, 120.0).to_path(0.1)),
+        ("star", star(5, 100.0, 40.0)),
+        ("wedge", wedge()),
+        ("donut", donut()),
+        ("plate", plate_and_hole().0),
+    ];
+    for (name, path) in &shapes {
+        for w in [6.0, 30.0, 100.0] {
+            check_dashed(name, path, path, w, [5000.0, 10.0]);
+        }
+    }
+}
+
+/// The same where the dash goes all the way round one contour, and the
+/// path's other contour is cut into dashes: the ring round the hole is
+/// masked by the whole fill, as the dashes beside it are.
+#[test]
+fn a_dash_all_the_way_round_a_hole_keeps_to_its_side() {
+    let (plate, hole) = plate_and_hole();
+    for w in [6.0, 30.0, 60.0] {
+        check_dashed("plate", &plate, &hole, w, [80.0, 30.0]);
+    }
+    let ring = donut();
+    let inner = Circle::new((130.0, 130.0), 45.0)
+        .to_path(1e-7)
+        .reverse_subpaths();
+    for w in [6.0, 30.0, 60.0, 100.0] {
+        check_dashed("donut", &ring, &inner, w, [290.0, 60.0]);
+    }
+}
+
+/// A dash wide enough to go over a hole does not paint the hole. Its edge
+/// passes the hole without meeting it, and the mask used to look no
+/// further than the edge.
+#[test]
+fn a_dash_over_a_hole_leaves_the_hole_open() {
+    let (plate, _) = plate_and_hole();
+    for w in [45.0, 60.0, 80.0] {
+        check_dashed("plate", &plate, &BezPath::new(), w, [24.0, 12.0]);
+    }
+}
+
+/// Where a path overlaps itself, a dash all the way round is not given the
+/// solid stroke's construction, which paints fill that is wound twice. The
+/// middle of a pentagram is, and an outside stroke has no business there.
+#[test]
+fn a_dash_round_a_pentagram_leaves_its_middle_open() {
+    let mut pentagram = BezPath::new();
+    for k in 0..5 {
+        let a = std::f64::consts::TAU * f64::from(2 * k) / 5.0;
+        let at = (100.0 + 90.0 * a.sin(), 100.0 - 90.0 * a.cos());
+        if k == 0 {
+            pentagram.move_to(at);
+        } else {
+            pentagram.line_to(at);
+        }
+    }
+    pentagram.close_path();
+    let style = StrokeStyle::new(4.0)
+        .with_alignment(StrokeAlignment::Outside)
+        .with_dash(DashStyle::new(5000.0, 10.0));
+    let out = stroke_aligned(&pentagram, &style, 0.05);
+    assert_eq!(out.winding(Point::new(100.0, 100.0)), 0);
+    assert_ne!(out.winding(Point::new(100.0, 8.0)), 0, "the tip is stroked");
 }

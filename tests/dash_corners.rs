@@ -1343,3 +1343,208 @@ fn dashes_pivot_next_to_a_short_first_segment() {
         }
     }
 }
+
+/// `path` stroked with one dash that starts `start` along it and is `on`
+/// long, before a gap of `gap` to where it starts again. With `cut`, the
+/// dash is two that meet there, `cut` from its start.
+fn one_dash(
+    path: &BezPath,
+    base: &StrokeStyle,
+    cap: Cap,
+    [start, on, gap]: [f64; 3],
+    cut: Option<f64>,
+) -> BezPath {
+    let pattern = match cut {
+        Some(cut) => vec![cut, 0.0, on - cut, gap],
+        None => vec![on, gap],
+    };
+    let dash = DashStyle::from_pattern(pattern)
+        .with_offset(-start)
+        .with_cap(cap);
+    let style = base.clone().with_join(Join::Round).with_dash(dash);
+    stroke_aligned(path, &style, 0.05)
+}
+
+/// The shapes of the report of dashes that lost their stroke, all closed
+/// and made of lines: two rectangles, and a star whose tips are sharper
+/// than a right angle and whose other corners turn the other way.
+fn closed_polygons() -> [(&'static str, BezPath); 3] {
+    let mut star = BezPath::new();
+    for k in 0..10 {
+        let r = if k % 2 == 0 { 80.0 } else { 40.0 };
+        let (s, c) = (core::f64::consts::PI * f64::from(k) / 5.0).sin_cos();
+        let at = (100.0 + r * s, 100.0 - r * c);
+        if k == 0 {
+            star.move_to(at);
+        } else {
+            star.line_to(at);
+        }
+    }
+    star.close_path();
+    [
+        ("wide", BezPath::from_svg("M20,20H180V120H20Z").unwrap()),
+        ("tall", BezPath::from_svg("M120,20h60v90h-60Z").unwrap()),
+        ("star", star),
+    ]
+}
+
+/// A dash that covers most of a closed contour paints more the wider it
+/// is, and keeps to its side of the fill.
+///
+/// Once the stroke is wide, both ends of such a dash go round one corner.
+/// The cut at its end was looked for along the whole outer edge of the
+/// dash, and found where the dash starts, so nearly all of the dash was cut
+/// off: the wide rectangle stroked outside painted 10,700 units² at width
+/// 20 and 255 at width 30. What was left could lie in the fill.
+#[test]
+fn a_long_dash_paints_more_the_wider_it_is() {
+    use StrokeAlignment::{Center, Outside};
+    let [(_, wide), (_, tall), (_, star)] = closed_polygons();
+    // The dash, and what it paints at each width: at least this much. The
+    // contours are 520 and 531 long, and the pattern starts over at the
+    // path's start, so each of these is one dash with a gap of 40.
+    let cases = [
+        (
+            "wide",
+            &wide,
+            Outside,
+            300.0,
+            [
+                (20.0, 10_500.0),
+                (30.0, 16_000.0),
+                (40.0, 23_000.0),
+                (100.0, 77_000.0),
+            ],
+        ),
+        (
+            "wide",
+            &wide,
+            Center,
+            400.0,
+            [
+                (20.0, 9_400.0),
+                (30.0, 14_000.0),
+                (40.0, 18_500.0),
+                (60.0, 27_000.0),
+            ],
+        ),
+        (
+            "star",
+            &star,
+            Outside,
+            300.0,
+            [
+                (20.0, 10_500.0),
+                (30.0, 16_500.0),
+                (50.0, 29_000.0),
+                (60.0, 36_500.0),
+            ],
+        ),
+        (
+            "star",
+            &star,
+            Center,
+            300.0,
+            [
+                (6.0, 2_800.0),
+                (20.0, 9_200.0),
+                (30.0, 13_300.0),
+                (40.0, 17_000.0),
+            ],
+        ),
+    ];
+    for (name, path, alignment, on, least) in cases {
+        for (w, least) in least {
+            let style = StrokeStyle::new(w)
+                .with_alignment(alignment)
+                .with_join(Join::Round)
+                .with_dash(DashStyle::new(on, 40.0));
+            let area = painted_area(&stroke_aligned(path, &style, 0.05));
+            assert!(
+                area >= least,
+                "{name}/{alignment:?} w={w}: {area:.0} units² painted, not {least}"
+            );
+        }
+    }
+    let style = StrokeStyle::new(100.0)
+        .with_alignment(Outside)
+        .with_join(Join::Round)
+        .with_dash(DashStyle::new(290.0, 40.0).with_cap(Cap::Round));
+    let out = stroke_aligned(&tall, &style, 0.05);
+    assert_eq!(out.winding(Point::new(150.0, 60.0)), 0, "the fill's middle");
+}
+
+/// A long dash paints what the same dash cut in two halfway along paints,
+/// wherever on the contour its gap is.
+///
+/// Neither half is long enough for its two ends to come near each other,
+/// so neither had the fault of
+/// [`a_long_dash_paints_more_the_wider_it_is`]. The halves meet in the
+/// middle of a straight side, where both end square.
+#[test]
+fn a_long_dash_paints_what_its_two_halves_do() {
+    const N: usize = 72;
+    for (name, path) in &closed_polygons() {
+        let sides: Vec<f64> = path.segments().map(|s| s.arclen(1e-9)).collect();
+        let len: f64 = sides.iter().sum();
+        // The middles of the sides, twice round.
+        let mut middles = Vec::new();
+        let mut at = 0.0;
+        for side in sides.iter().chain(&sides) {
+            middles.push(at + 0.5 * side);
+            at += side;
+        }
+        for alignment in [
+            StrokeAlignment::Center,
+            StrokeAlignment::Inside,
+            StrokeAlignment::Outside,
+        ] {
+            for w in [10.0, 30.0, 45.0, 100.0] {
+                let base = StrokeStyle::new(w).with_alignment(alignment);
+                let bbox = path.bounding_box().inflate(1.5 * w, 1.5 * w);
+                let filled = painted(path, bbox, N);
+                for (gap, k) in [6.0, 40.0]
+                    .into_iter()
+                    .flat_map(|gap| (0..7).map(move |k| (gap, k)))
+                {
+                    let start = (f64::from(k) + 0.37) / 7.0 * len;
+                    let on = len - gap;
+                    let half = start + 0.5 * on;
+                    let cut = middles
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| (a - half).abs().total_cmp(&(b - half).abs()))
+                        .unwrap()
+                        - start;
+                    for cap in [Cap::Butt, Cap::Round, Cap::Square] {
+                        let dash = [start, on, gap];
+                        let whole = painted(&one_dash(path, &base, cap, dash, None), bbox, N);
+                        let halves = painted(&one_dash(path, &base, cap, dash, Some(cut)), bbox, N);
+                        let label =
+                            format!("{name}/{alignment:?}/{cap:?} w={w} gap={gap} from {start:.1}");
+                        let area = halves.iter().filter(|on| **on).count();
+                        let differ = whole.iter().zip(&halves).filter(|(a, b)| a != b).count();
+                        assert!(area > 0, "{label}: nothing painted");
+                        assert!(
+                            differ * 100 <= area,
+                            "{label}: {differ} samples differ, of {area}"
+                        );
+                        // No sample here lies on the path, so each has a side.
+                        let strayed = whole
+                            .iter()
+                            .zip(&filled)
+                            .filter(|&(&on, &filled)| {
+                                on && match alignment {
+                                    StrokeAlignment::Inside => !filled,
+                                    StrokeAlignment::Outside => filled,
+                                    _ => false,
+                                }
+                            })
+                            .count();
+                        assert!(strayed == 0, "{label}: {strayed} samples off its side");
+                    }
+                }
+            }
+        }
+    }
+}
